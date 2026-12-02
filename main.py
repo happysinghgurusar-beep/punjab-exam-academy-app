@@ -27,8 +27,18 @@ from kivy.uix.textinput import TextInput
 # Replace with your raw GitHub exam_bank.db URL for 1-tap student sync
 GITHUB_DB_URL = "https://raw.githubusercontent.com/happysinghgurusar-beep/punjab-exam-academy-data/main/exam_bank.db"
 
-EXAM_DB_PATH = "/storage/emulated/0/Download/exam_bank.db"
-USER_DB_PATH = "/storage/emulated/0/Download/user_data.db"
+def _resolve_db_dir():
+    if "ANDROID_ARGUMENT" in os.environ:
+        app = App.get_running_app()
+        if app is not None:
+            return app.user_data_dir
+        base = os.path.join(os.path.expanduser("~"), ".punjab_exam_academy")
+        os.makedirs(base, exist_ok=True)
+        return base
+    return "/storage/emulated/0/Download"
+
+EXAM_DB_PATH = os.path.join(_resolve_db_dir(), "exam_bank.db")
+USER_DB_PATH = os.path.join(_resolve_db_dir(), "user_data.db")
 CRASH_LOG_PATH = "/storage/emulated/0/Download/student_crash_log.txt"
 
 SECONDS_PER_QUESTION = 45
@@ -1553,6 +1563,15 @@ class AboutAuthorScreen(Screen):
 
 class StudentApp(App):
     def build(self):
+        global EXAM_DB_PATH, USER_DB_PATH
+        if "ANDROID_ARGUMENT" in os.environ:
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            EXAM_DB_PATH = os.path.join(self.user_data_dir, "exam_bank.db")
+            USER_DB_PATH = os.path.join(self.user_data_dir, "user_data.db")
+            bundled_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_bank.db")
+            if not os.path.exists(EXAM_DB_PATH) and os.path.exists(bundled_db):
+                import shutil
+                shutil.copy2(bundled_db, EXAM_DB_PATH)
         init_user_db()
         sync_theme()
         sm = ScreenManager()
