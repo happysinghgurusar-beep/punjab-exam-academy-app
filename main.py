@@ -32,9 +32,7 @@ def _resolve_db_dir():
         app = App.get_running_app()
         if app is not None:
             return app.user_data_dir
-        base = os.path.join(os.path.expanduser("~"), ".punjab_exam_academy")
-        os.makedirs(base, exist_ok=True)
-        return base
+        return os.path.dirname(os.path.abspath(__file__))
     return "/storage/emulated/0/Download"
 
 EXAM_DB_PATH = os.path.join(_resolve_db_dir(), "exam_bank.db")
