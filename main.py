@@ -1563,6 +1563,12 @@ class AboutAuthorScreen(Screen):
 
 class StudentApp(App):
     def build(self):
+        try:
+            return self._real_build()
+        except Exception:
+            return TextInput(text="CRASH LOG:\n\n" + traceback.format_exc(), readonly=True, font_size="12sp")
+
+    def _real_build(self):
         global EXAM_DB_PATH, USER_DB_PATH
         if "ANDROID_ARGUMENT" in os.environ:
             os.makedirs(self.user_data_dir, exist_ok=True)
