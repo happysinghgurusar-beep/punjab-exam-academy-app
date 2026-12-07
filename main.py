@@ -17,6 +17,7 @@ from kivy.uix.switch import Switch
 from kivy.uix.popup import Popup
 from kivy.uix.progressbar import ProgressBar
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
+from splash_screen import SplashScreen
 import re
 import uuid
 from kivy.uix.textinput import TextInput
@@ -36,7 +37,20 @@ def _resolve_db_dir():
     return "/storage/emulated/0/Download"
 
 _SHARED_EXAM_DB = "/storage/emulated/0/Download/exam_bank.db"
-EXAM_DB_PATH = _SHARED_EXAM_DB if os.path.exists(_SHARED_EXAM_DB) else os.path.join(_resolve_db_dir(), "exam_bank.db")
+
+
+def _resolve_exam_db_path(app=None):
+    if os.path.exists(_SHARED_EXAM_DB):
+        return _SHARED_EXAM_DB
+    if "ANDROID_ARGUMENT" in os.environ:
+        running = app if app is not None else App.get_running_app()
+        if running is not None and getattr(running, "user_data_dir", None):
+            return os.path.join(running.user_data_dir, "exam_bank.db")
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_bank.db")
+    return _SHARED_EXAM_DB
+
+
+EXAM_DB_PATH = _resolve_exam_db_path()
 USER_DB_PATH = os.path.join(_resolve_db_dir(), "user_data.db")
 CRASH_LOG_PATH = "/storage/emulated/0/Download/student_crash_log.txt"
 
@@ -153,6 +167,8 @@ def open_profile_popup(on_saved=None):
 
 
 def get_exam_conn():
+    global EXAM_DB_PATH
+    EXAM_DB_PATH = _resolve_exam_db_path()
     if not os.path.exists(EXAM_DB_PATH):
         return None
     conn = sqlite3.connect(EXAM_DB_PATH)
@@ -3047,15 +3063,17 @@ class StudentApp(App):
         global EXAM_DB_PATH, USER_DB_PATH
         if "ANDROID_ARGUMENT" in os.environ:
             os.makedirs(self.user_data_dir, exist_ok=True)
-            EXAM_DB_PATH = os.path.join(self.user_data_dir, "exam_bank.db")
             USER_DB_PATH = os.path.join(self.user_data_dir, "user_data.db")
+            local_app_db = os.path.join(self.user_data_dir, "exam_bank.db")
             bundled_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_bank.db")
-            if not os.path.exists(EXAM_DB_PATH) and os.path.exists(bundled_db):
+            if not os.path.exists(local_app_db) and os.path.exists(bundled_db):
                 import shutil
-                shutil.copy2(bundled_db, EXAM_DB_PATH)
+                shutil.copy2(bundled_db, local_app_db)
+        EXAM_DB_PATH = _resolve_exam_db_path(self)
         init_user_db()
         sync_theme()
         sm = ScreenManager()
+        sm.add_widget(SplashScreen(name="splash", target_screen="home", delay_sec=1.5))
         for cls, name in (
             (HomeScreen, "home"),
             (SubjectsScreen, "subjects"),
@@ -3072,6 +3090,7 @@ class StudentApp(App):
             (AboutAuthorScreen, "about_author")
         ):
             sm.add_widget(cls(name=name))
+        sm.current = "splash"
         return sm
 
     def _enable_flag_secure(self):
