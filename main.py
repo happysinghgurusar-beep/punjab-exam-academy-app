@@ -122,7 +122,7 @@ def open_profile_popup(on_saved=None):
     prof = get_user_profile()
     box = BoxLayout(orientation="vertical", padding=16, spacing=10)
     box.add_widget(Label(
-        text="[b]Welcome to Punjab Exam Academy[/b]\nSet your Leaderboard profile:",
+        text="[b]Welcome to RxBank: Pharma Quiz[/b]\nSet your Leaderboard profile:",
         markup=True, halign="center", size_hint_y=None, height=48
     ))
     u_in = TextInput(
@@ -559,7 +559,7 @@ class HomeScreen(Screen):
 
         sub_col = THEME.get("subtext", (0.32, 0.44, 0.48, 1))
         self.title_lbl = Label(
-            text="[b]Punjab Exam Academy[/b]",
+            text="[b]RxBank: Pharma Quiz[/b]",
             markup=True, font_size=24, color=THEME["text"], size_hint_y=None, height=36
         )
         self.profile_sub_lbl = Label(
@@ -918,7 +918,7 @@ class NotesReaderScreen(Screen):
         header_markup = (
             f"[b][color=#0E5A63]PUNJAB EXAM ACADEMY — STUDY SHEET[/color][/b]\n"
             f"[b]Subject:[/b] {subj}   |   [b]Chapter:[/b] {topic}\n"
-            f"[size=12][color=#5A6A72]Licensed to: {student_tag}  •  t.me/punjabpharm[/color][/size]\n"
+            f"[size=12][color=#5A6A72]Licensed to: {student_tag}  •  t.me/pharmacyquizzz[/color][/size]\n"
             f"[color=#B0C4C8]────────────────────────────────────────[/color]"
         )
         self.sheet_box.add_widget(
@@ -962,7 +962,7 @@ class NotesReaderScreen(Screen):
             )
 
         footer_markup = (
-            "[size=12][color=#5A6A72]Punjab Exam Academy • t.me/punjabpharm • "
+            "[size=12][color=#5A6A72]RxBank: Pharma Quiz • t.me/pharmacyquizzz • "
             "In-App Protected Study Material[/color][/size]"
         )
         self.sheet_box.add_widget(

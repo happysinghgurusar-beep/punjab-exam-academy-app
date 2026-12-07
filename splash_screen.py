@@ -51,7 +51,7 @@ class SplashScreen(Screen):
 
         layout.add_widget(
             Label(
-                text="[b]Punjab Exam Academy[/b]",
+                text="[b]RxBank: Pharma Quiz[/b]",
                 markup=True,
                 font_size=22,
                 size_hint_y=None,

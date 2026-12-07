@@ -1,5 +1,5 @@
 [app]
-title = Punjab Exam Academy
+title = RxBank: Pharma Quiz
 package.name = punjabexamacademy
 package.domain = org.punjabpharmacy
 source.dir = .
