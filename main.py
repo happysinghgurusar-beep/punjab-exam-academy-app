@@ -9,7 +9,7 @@ from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.graphics import Color, RoundedRectangle
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.gridlayout import GridLayout
+from kivy.core.clipboard import Clipboard
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
 from kivy.uix.button import Button
@@ -35,7 +35,8 @@ def _resolve_db_dir():
         return os.path.dirname(os.path.abspath(__file__))
     return "/storage/emulated/0/Download"
 
-EXAM_DB_PATH = os.path.join(_resolve_db_dir(), "exam_bank.db")
+_SHARED_EXAM_DB = "/storage/emulated/0/Download/exam_bank.db"
+EXAM_DB_PATH = _SHARED_EXAM_DB if os.path.exists(_SHARED_EXAM_DB) else os.path.join(_resolve_db_dir(), "exam_bank.db")
 USER_DB_PATH = os.path.join(_resolve_db_dir(), "user_data.db")
 CRASH_LOG_PATH = "/storage/emulated/0/Download/student_crash_log.txt"
 
@@ -314,6 +315,157 @@ def record_answer_stats(subject_name, topic_name, ssid, qid, chosen, is_correct,
     conn.close()
 
 
+# Hidden monetization switch for Saved Notes (flip to True later for Rs 15/chapter)
+NOTES_PREMIUM_ENABLED = False
+NOTES_CHAPTER_PRICE_INR = 15
+
+def is_notes_paid_for_quiz(ssid=0):
+    global_paid = bool(NOTES_PREMIUM_ENABLED)
+    quiz_paid = False
+    conn = get_exam_conn()
+    if not conn:
+        return global_paid
+    try:
+        tbls = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "App_Config" in tbls:
+            row = conn.execute("SELECT notes_paid_enabled FROM App_Config WHERE id=1").fetchone()
+            if row:
+                global_paid = bool(row[0])
+        if ssid and "SubSubcategories" in tbls:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(SubSubcategories)").fetchall()}
+            if "notes_paid" in cols:
+                qrow = conn.execute("SELECT notes_paid FROM SubSubcategories WHERE id=?", (ssid,)).fetchone()
+                if qrow:
+                    quiz_paid = bool(qrow[0])
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return global_paid or quiz_paid
+
+
+def _item_is_premium(table_name, row_id):
+    if not row_id:
+        return False
+    conn = get_exam_conn()
+    if not conn:
+        return False
+    try:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+        if "is_premium" not in cols:
+            return False
+        row = conn.execute(f"SELECT is_premium FROM {table_name} WHERE id=?", (row_id,)).fetchone()
+        return bool(row and row[0])
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def show_premium_item_popup(title_label):
+    box = BoxLayout(orientation="vertical", padding=16, spacing=12)
+    msg = (
+        f"[b]Premium Content[/b]\n"
+        f"'{title_label}' is marked as a premium item."
+    )
+    box.add_widget(WrapLabel(text=msg, markup=True, halign="center", size_hint_y=None))
+    close_btn = ModernButton(text="OK", size_hint_y=None, height=44, bg_color=(0.18, 0.45, 0.66, 1))
+    box.add_widget(close_btn)
+    pop = Popup(title="PRO Access", content=box, size_hint=(0.86, 0.4))
+    close_btn.bind(on_press=pop.dismiss)
+    pop.open()
+
+
+def is_note_unlocked(note_key):
+    if not NOTES_PREMIUM_ENABLED:
+        return True
+    conn = sqlite3.connect(USER_DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS Saved_Notes ("
+        "note_key TEXT PRIMARY KEY, subject_name TEXT, topic_name TEXT, "
+        "question_count INTEGER, questions_json TEXT, price_inr INTEGER DEFAULT 15, "
+        "is_unlocked INTEGER DEFAULT 1, saved_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+    )
+    row = c.execute("SELECT is_unlocked FROM Saved_Notes WHERE note_key=?", (note_key,)).fetchone()
+    conn.close()
+    return bool(row and row[0] == 1)
+
+def unlock_note_chapter(note_key):
+    conn = sqlite3.connect(USER_DB_PATH)
+    c = conn.cursor()
+    c.execute("UPDATE Saved_Notes SET is_unlocked=1 WHERE note_key=?", (note_key,))
+    conn.commit()
+    conn.close()
+
+def save_quiz_notes(note_key, subject_name, topic_name, questions_list, price_inr=15, is_unlocked=1):
+    conn = sqlite3.connect(USER_DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS Saved_Notes ("
+        "note_key TEXT PRIMARY KEY, "
+        "subject_name TEXT, "
+        "topic_name TEXT, "
+        "question_count INTEGER, "
+        "questions_json TEXT, "
+        "price_inr INTEGER DEFAULT 15, "
+        "is_unlocked INTEGER DEFAULT 1, "
+        "saved_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+    )
+    clean_qs = [
+        {
+            "question_text": q.get("question_text", ""),
+            "option_a": q.get("option_a", ""),
+            "option_b": q.get("option_b", ""),
+            "option_c": q.get("option_c", ""),
+            "option_d": q.get("option_d", ""),
+            "correct_answer": q.get("correct_answer", ""),
+            "explanation": q.get("explanation", ""),
+        }
+        for q in (questions_list or [])
+    ]
+    c.execute(
+        "INSERT INTO Saved_Notes (note_key, subject_name, topic_name, question_count, questions_json, price_inr, is_unlocked, saved_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(note_key) DO UPDATE SET "
+        "subject_name=excluded.subject_name, "
+        "topic_name=excluded.topic_name, "
+        "question_count=excluded.question_count, "
+        "questions_json=excluded.questions_json, "
+        "is_unlocked=MAX(Saved_Notes.is_unlocked, excluded.is_unlocked), "
+        "saved_at=CURRENT_TIMESTAMP",
+        (note_key, subject_name, topic_name, len(clean_qs), json.dumps(clean_qs), price_inr, is_unlocked),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_saved_notes():
+    conn = sqlite3.connect(USER_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS Saved_Notes ("
+        "note_key TEXT PRIMARY KEY, "
+        "subject_name TEXT, "
+        "topic_name TEXT, "
+        "question_count INTEGER, "
+        "questions_json TEXT, "
+        "price_inr INTEGER DEFAULT 15, "
+        "is_unlocked INTEGER DEFAULT 1, "
+        "saved_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+    )
+    rows = c.execute(
+        "SELECT note_key, subject_name, topic_name, question_count, questions_json, price_inr, is_unlocked, saved_at "
+        "FROM Saved_Notes ORDER BY saved_at DESC"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def get_mistake_count():
     conn = sqlite3.connect(USER_DB_PATH)
     cnt = conn.execute("SELECT COUNT(*) FROM User_Mistakes").fetchone()[0]
@@ -386,72 +538,111 @@ def make_header(title, on_back):
 class HomeScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        wrap = BoxLayout(padding=16)
-        self.card = GlassCard(orientation="vertical", padding=18, spacing=12)
+        wrap = BoxLayout(padding=14)
+        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
 
+        sub_col = THEME.get("subtext", (0.32, 0.44, 0.48, 1))
         self.title_lbl = Label(
             text="[b]Punjab Exam Academy[/b]",
-            markup=True, font_size=26, color=THEME["text"], size_hint_y=None, height=44
+            markup=True, font_size=24, color=THEME["text"], size_hint_y=None, height=36
+        )
+        self.profile_sub_lbl = Label(
+            text="Student Profile",
+            font_size=13, color=sub_col, size_hint_y=None, height=20
         )
         self.card.add_widget(self.title_lbl)
+        self.card.add_widget(self.profile_sub_lbl)
 
-        # Daily Quiz Banner
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
+        menu_box = BoxLayout(orientation="vertical", spacing=8, size_hint_y=None)
+        menu_box.bind(minimum_height=menu_box.setter("height"))
+
+        # Today's Quiz (Medical Teal)
         self.daily_btn = ModernButton(
-            text="Daily Quiz: Not Set", size_hint_y=None, height=52, bg_color=(0.85, 0.45, 0.08, 1)
+            text="Today's Quiz: Loading...",
+            size_hint_y=None, height=50, bg_color=(0.11, 0.49, 0.52, 1)
         )
         self.daily_btn.bind(on_press=self.open_daily_quiz)
-        self.card.add_widget(self.daily_btn)
+        menu_box.add_widget(self.daily_btn)
 
-        # Quick Action Row: My Mistakes + My Performance
-        quick_row = BoxLayout(size_hint_y=None, height=52, spacing=10)
-        self.mistakes_btn = ModernButton(text="My Mistakes (0)", bg_color=(0.78, 0.18, 0.2, 1))
-        self.mistakes_btn.bind(on_press=lambda x: goto(self.manager, "mistakes", "left"))
-        self.perf_btn = ModernButton(text="My Performance", bg_color=(0.12, 0.55, 0.4, 1))
+        # Subject List (Clinical Blue)
+        self.subjects_btn = ModernButton(
+            text="Subject List",
+            size_hint_y=None, height=48, bg_color=(0.18, 0.45, 0.66, 1)
+        )
+        self.subjects_btn.bind(on_press=lambda x: goto(self.manager, "subjects", "left"))
+        menu_box.add_widget(self.subjects_btn)
+
+        self.test_yourself_btn = ModernButton(
+            text="Test Yourself (All Subjects)",
+            size_hint_y=None, height=48, bg_color=(0.36, 0.28, 0.64, 1)
+        )
+        self.test_yourself_btn.bind(on_press=lambda x: goto(self.manager, "test_yourself", "left"))
+        menu_box.add_widget(self.test_yourself_btn)
+
+        # My Performance (Soft Sage / Mint)
+        self.perf_btn = ModernButton(
+            text="My Performance",
+            size_hint_y=None, height=46, bg_color=(0.20, 0.54, 0.45, 1)
+        )
         self.perf_btn.bind(on_press=lambda x: goto(self.manager, "performance", "left"))
-        quick_row.add_widget(self.mistakes_btn)
-        quick_row.add_widget(self.perf_btn)
-        self.card.add_widget(quick_row)
-        
-                # Leaderboard button
+        menu_box.add_widget(self.perf_btn)
+
+        # My Mistakes (Soft Coral / Rose)
+        self.mistakes_btn = ModernButton(
+            text="My Mistakes (0)",
+            size_hint_y=None, height=46, bg_color=(0.68, 0.31, 0.33, 1)
+        )
+        self.mistakes_btn.bind(on_press=lambda x: goto(self.manager, "mistakes", "left"))
+        menu_box.add_widget(self.mistakes_btn)
+
+        # Saved Notes (Aqua Teal)
+        self.notes_btn = ModernButton(
+            text="Saved Notes",
+            size_hint_y=None, height=46, bg_color=(0.15, 0.52, 0.56, 1)
+        )
+        self.notes_btn.bind(on_press=lambda x: goto(self.manager, "saved_notes", "left"))
+        menu_box.add_widget(self.notes_btn)
+
+        # Leaderboard (Calm Cerulean Slate)
         self.board_btn = ModernButton(
-            text="Leaderboard (All-Time & Weekly)",
-            size_hint_y=None,
-            height=46,
-            bg_color=(0.35, 0.25, 0.65, 1),
+            text="Leaderboard",
+            size_hint_y=None, height=46, bg_color=(0.25, 0.44, 0.60, 1)
         )
         self.board_btn.bind(on_press=lambda x: goto(self.manager, "leaderboard", "left"))
-        self.card.add_widget(self.board_btn)
+        menu_box.add_widget(self.board_btn)
 
+        # Sync Quizzes (Fresh Medical Blue)
+        self.sync_btn = ModernButton(
+            text="Sync Quizzes",
+            size_hint_y=None, height=46, bg_color=(0.22, 0.49, 0.68, 1)
+        )
+        self.sync_btn.bind(on_press=self.sync_db)
+        menu_box.add_widget(self.sync_btn)
+
+        # User Profile (Soft Seafoam Slate)
+        self.profile_btn = ModernButton(
+            text="User Profile",
+            size_hint_y=None, height=46, bg_color=(0.28, 0.48, 0.52, 1)
+        )
+        self.profile_btn.bind(on_press=self.open_profile)
+        menu_box.add_widget(self.profile_btn)
+
+        # About Developer (Cool Mist Slate)
         self.about_btn = ModernButton(
-            text="About Author",
-            size_hint_y=None,
-            height=42,
-            bg_color=(0.16, 0.52, 0.48, 1),
+            text="About Developer",
+            size_hint_y=None, height=46, bg_color=(0.36, 0.45, 0.52, 1)
         )
         self.about_btn.bind(on_press=lambda x: goto(self.manager, "about_author", "left"))
-        self.card.add_widget(self.about_btn)
+        menu_box.add_widget(self.about_btn)
 
-
-
-        # Subjects List
-        self.sub_hdr = Label(
-            text="[b]Subjects & Mock Tests[/b]", markup=True, font_size=17,
-            color=THEME["text"], size_hint_y=None, height=30, halign="left"
-        )
-        self.card.add_widget(self.sub_hdr)
-
-        scroll = ScrollView()
-        self.cat_list = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
-        self.cat_list.bind(minimum_height=self.cat_list.setter("height"))
-        scroll.add_widget(self.cat_list)
+        scroll.add_widget(menu_box)
         self.card.add_widget(scroll)
 
-        # Sync Button
-        self.sync_status = Label(text="", size_hint_y=None, height=22, font_size=13, color=(0.1, 0.6, 0.25, 1))
-        self.sync_btn = ModernButton(text="Sync New Quizzes", size_hint_y=None, height=48, bg_color=(0.12, 0.38, 0.78, 1))
-        self.sync_btn.bind(on_press=self.sync_db)
+        self.sync_status = Label(
+            text="", size_hint_y=None, height=22, font_size=13, color=(0.14, 0.52, 0.38, 1)
+        )
         self.card.add_widget(self.sync_status)
-        self.card.add_widget(self.sync_btn)
 
         wrap.add_widget(self.card)
         self.add_widget(wrap)
@@ -461,23 +652,30 @@ class HomeScreen(Screen):
         sync_theme()
         self.card.refresh()
         self.title_lbl.color = THEME["text"]
-        self.sub_hdr.color = THEME["text"]
+        self.profile_sub_lbl.color = THEME.get("subtext", (0.32, 0.44, 0.48, 1))
         self.mistakes_btn.text = f"My Mistakes ({get_mistake_count()})"
+        prof = get_user_profile()
+        if prof.get("display_name") or prof.get("username"):
+            disp = prof.get("display_name") or prof.get("username")
+            uname = f" (@{prof['username']})" if prof.get("username") else ""
+            self.profile_sub_lbl.text = f"{disp}{uname}"
+        else:
+            self.profile_sub_lbl.text = "Set your profile in User Profile"
         self.load_home_data()
 
+    def open_profile(self, instance):
+        open_profile_popup(on_saved=lambda u, d: self.on_pre_enter())
+
     def load_home_data(self):
-        self.cat_list.clear_widgets()
         self.daily_meta = None
         conn = get_exam_conn()
         if not conn:
-            self.daily_btn.text = "Database Not Found — Tap Sync"
-            self.cat_list.add_widget(
-                WrapLabel(text="No exam_bank.db found in Downloads. Tap 'Sync New Quizzes' below.", color=THEME["text"], size_hint_y=None)
-            )
+            self.daily_btn.text = "Today's Quiz: Sync Required"
+            if not self.sync_status.text:
+                self.sync_status.text = "Database not found yet. Tap 'Sync Quizzes'."
             return
 
         try:
-            # Load Daily Quiz
             drow = conn.execute(
                 "SELECT ss.id AS ssid, ss.name AS topic, c.name AS subject "
                 "FROM SubSubcategories ss "
@@ -487,18 +685,9 @@ class HomeScreen(Screen):
             ).fetchone()
             if drow:
                 self.daily_meta = dict(drow)
-                self.daily_btn.text = f"Today's Daily Quiz: {drow['topic']}"
+                self.daily_btn.text = f"Today's Quiz: {drow['topic']}"
             else:
-                self.daily_btn.text = "Daily Quiz: None Set"
-
-            # Load Categories
-            cats = conn.execute("SELECT id, name, is_premium FROM Categories ORDER BY id ASC").fetchall()
-            for cat in cats:
-                tag = " [PRO]" if cat["is_premium"] else ""
-                col = (0.55, 0.25, 0.7, 1) if cat["is_premium"] else (0.1, 0.48, 0.72, 1)
-                btn = ModernButton(text=f"{cat['name']}{tag}", size_hint_y=None, height=52, bg_color=col)
-                btn.bind(on_press=lambda x, cid=cat["id"], cname=cat["name"]: self.open_subject(cid, cname))
-                self.cat_list.add_widget(btn)
+                self.daily_btn.text = "Today's Quiz: None Set"
         finally:
             conn.close()
 
@@ -534,6 +723,242 @@ class HomeScreen(Screen):
         except Exception as e:
             self.sync_status.text = f"Sync failed: {e}"
 
+
+class SubjectsScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        wrap = BoxLayout(padding=14)
+        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
+
+        top = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        back_btn = ModernButton(text="Back", size_hint_x=None, width=84, bg_color=(0.36, 0.45, 0.52, 1))
+        back_btn.bind(on_press=lambda x: goto(self.manager, "home", "right"))
+        self.hdr = Label(text="[b]Subject List[/b]", markup=True, font_size=21, color=THEME["text"])
+        top.add_widget(back_btn)
+        top.add_widget(self.hdr)
+        self.card.add_widget(top)
+
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
+        self.sub_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        self.sub_box.bind(minimum_height=self.sub_box.setter("height"))
+        scroll.add_widget(self.sub_box)
+        self.card.add_widget(scroll)
+
+        wrap.add_widget(self.card)
+        self.add_widget(wrap)
+
+    def on_pre_enter(self):
+        sync_theme()
+        self.card.refresh()
+        self.hdr.color = THEME["text"]
+        self.sub_box.clear_widgets()
+        conn = get_exam_conn()
+        if not conn:
+            self.sub_box.add_widget(
+                Label(text="No quiz database found. Tap 'Sync Quizzes' on Home.", color=THEME["text"], size_hint_y=None, height=40)
+            )
+            return
+        try:
+            cats = conn.execute("SELECT id, name, is_premium FROM Categories ORDER BY id ASC").fetchall()
+            if not cats:
+                self.sub_box.add_widget(
+                    Label(text="No subjects available yet.", color=THEME["text"], size_hint_y=None, height=40)
+                )
+                return
+            for cat in cats:
+                tag = " [PRO]" if cat["is_premium"] else ""
+                col = (0.25, 0.44, 0.60, 1) if cat["is_premium"] else (0.15, 0.47, 0.56, 1)
+                btn = ModernButton(text=f"{cat['name']}{tag}", size_hint_y=None, height=52, bg_color=col)
+                btn.bind(on_press=lambda x, cid=cat["id"], cname=cat["name"]: self._open_cat(cid, cname))
+                self.sub_box.add_widget(btn)
+        finally:
+            conn.close()
+
+    def _open_cat(self, cat_id, cat_name):
+        if _item_is_premium("Categories", cat_id):
+            show_premium_item_popup(cat_name)
+            return
+        brow = self.manager.get_screen("browser")
+        brow.load_chapters(cat_id, cat_name)
+        goto(self.manager, "browser", "left")
+
+
+class SavedNotesScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        wrap = BoxLayout(padding=14)
+        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
+
+        top = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        back_btn = ModernButton(text="Back", size_hint_x=None, width=84, bg_color=(0.36, 0.45, 0.52, 1))
+        back_btn.bind(on_press=lambda x: goto(self.manager, "home", "right"))
+        self.hdr = Label(text="[b]Saved Notes Vault[/b]", markup=True, font_size=21, color=THEME["text"])
+        top.add_widget(back_btn)
+        top.add_widget(self.hdr)
+        self.card.add_widget(top)
+
+        self.sub_lbl = Label(
+            text="In-app offline MCQ study sheets (Protected View)",
+            font_size=13, color=THEME.get("subtext", (0.35, 0.42, 0.48, 1)), size_hint_y=None, height=22
+        )
+        self.card.add_widget(self.sub_lbl)
+
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
+        self.notes_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        self.notes_box.bind(minimum_height=self.notes_box.setter("height"))
+        scroll.add_widget(self.notes_box)
+        self.card.add_widget(scroll)
+
+        wrap.add_widget(self.card)
+        self.add_widget(wrap)
+
+    def on_pre_enter(self):
+        sync_theme()
+        self.card.refresh()
+        self.hdr.color = THEME["text"]
+        self.sub_lbl.color = THEME.get("subtext", (0.35, 0.42, 0.48, 1))
+        self.notes_box.clear_widgets()
+
+        notes = get_saved_notes()
+        if not notes:
+            self.notes_box.add_widget(
+                WrapLabel(
+                    text="No saved notes yet.\nComplete any quiz and tap 'Save Notes' to store its full MCQ sheet here.",
+                    color=THEME["text"],
+                    halign="center",
+                    size_hint_y=None,
+                )
+            )
+            return
+
+        for item in notes:
+            q_cnt = item.get("question_count", 0)
+            subj = item.get("subject_name") or "General"
+            topic = item.get("topic_name") or "Chapter Notes"
+            btn = ModernButton(
+                text=f"{topic}\n{subj}  |  {q_cnt} MCQs",
+                size_hint_y=None,
+                height=62,
+                bg_color=(0.15, 0.48, 0.54, 1),
+            )
+            btn.bind(on_press=lambda x, rec=item: self._open_note(rec))
+            self.notes_box.add_widget(btn)
+
+    def _open_note(self, note_record):
+        reader = self.manager.get_screen("notes_reader")
+        reader.load_note(note_record)
+        goto(self.manager, "notes_reader", "left")
+
+
+class NotesReaderScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        wrap = BoxLayout(padding=12)
+        self.card = GlassCard(orientation="vertical", padding=14, spacing=8)
+
+        top = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        back_btn = ModernButton(text="Back", size_hint_x=None, width=80, bg_color=(0.36, 0.45, 0.52, 1))
+        back_btn.bind(on_press=lambda x: goto(self.manager, "saved_notes", "right"))
+        self.hdr = Label(text="[b]Chapter Notes[/b]", markup=True, font_size=19, color=THEME["text"])
+        top.add_widget(back_btn)
+        top.add_widget(self.hdr)
+        self.card.add_widget(top)
+
+        # PDF-like white paper sheet container inside app (no share/export)
+        self.paper = BoxLayout(orientation="vertical", padding=14, spacing=8)
+        with self.paper.canvas.before:
+            Color(0.98, 0.99, 0.99, 1)
+            self._paper_rect = RoundedRectangle(pos=self.paper.pos, size=self.paper.size, radius=[12])
+        self.paper.bind(pos=self._upd_paper, size=self._upd_paper)
+
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
+        self.sheet_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        self.sheet_box.bind(minimum_height=self.sheet_box.setter("height"))
+        scroll.add_widget(self.sheet_box)
+        self.paper.add_widget(scroll)
+
+        self.card.add_widget(self.paper)
+        wrap.add_widget(self.card)
+        self.add_widget(wrap)
+
+    def _upd_paper(self, *args):
+        self._paper_rect.pos = self.paper.pos
+        self._paper_rect.size = self.paper.size
+
+    def on_pre_enter(self):
+        sync_theme()
+        self.card.refresh()
+        self.hdr.color = THEME["text"]
+
+    def load_note(self, note_record):
+        self.sheet_box.clear_widgets()
+        subj = note_record.get("subject_name") or "General"
+        topic = note_record.get("topic_name") or "Chapter Notes"
+        self.hdr.text = f"[b]{topic}[/b]"
+
+        prof = get_user_profile()
+        student_tag = prof.get("display_name") or prof.get("username") or prof.get("device_id") or "Student Copy"
+
+        header_markup = (
+            f"[b][color=#0E5A63]PUNJAB EXAM ACADEMY — STUDY SHEET[/color][/b]\n"
+            f"[b]Subject:[/b] {subj}   |   [b]Chapter:[/b] {topic}\n"
+            f"[size=12][color=#5A6A72]Licensed to: {student_tag}  •  t.me/punjabpharm[/color][/size]\n"
+            f"[color=#B0C4C8]────────────────────────────────────────[/color]"
+        )
+        self.sheet_box.add_widget(
+            WrapLabel(
+                text=header_markup,
+                markup=True,
+                font_size=14,
+                color=(0.12, 0.16, 0.20, 1),
+                size_hint_y=None,
+            )
+        )
+
+        try:
+            questions = json.loads(note_record.get("questions_json") or "[]")
+        except Exception:
+            questions = []
+
+        for idx, q in enumerate(questions, 1):
+            ans = (q.get("correct_answer") or "").strip().upper()
+            expl = (q.get("explanation") or "").strip()
+            block = (
+                f"[b][color=#0F3D5E]Q{idx}. {q.get('question_text', '')}[/color][/b]\n"
+                f"   A) {q.get('option_a', '')}\n"
+                f"   B) {q.get('option_b', '')}\n"
+                f"   C) {q.get('option_c', '')}\n"
+                f"   D) {q.get('option_d', '')}\n"
+                f"[b][color=#136F4A]   ✔ Answer: {ans}[/color][/b]"
+            )
+            if expl:
+                block += f"\n[color=#334752]   Note: {expl}[/color]"
+            block += "\n[color=#D6E2E5]────────────────────────────────────────[/color]"
+
+            self.sheet_box.add_widget(
+                WrapLabel(
+                    text=block,
+                    markup=True,
+                    font_size=14,
+                    color=(0.12, 0.15, 0.18, 1),
+                    size_hint_y=None,
+                )
+            )
+
+        footer_markup = (
+            "[size=12][color=#5A6A72]Punjab Exam Academy • t.me/punjabpharm • "
+            "In-App Protected Study Material[/color][/size]"
+        )
+        self.sheet_box.add_widget(
+            WrapLabel(
+                text=footer_markup,
+                markup=True,
+                halign="center",
+                font_size=12,
+                color=(0.35, 0.42, 0.48, 1),
+                size_hint_y=None,
+            )
+        )
 
 # --- SCREEN 2: CHAPTER & TOPIC BROWSER ---
 class BrowserScreen(Screen):
@@ -631,6 +1056,728 @@ class BrowserScreen(Screen):
         goto(self.manager, "quiz", "left")
 
 
+REPORTS_DB_PATH = "/storage/emulated/0/Download/reported_mcqs.db"
+REPORT_REASONS = [
+    "Wrong Answer",
+    "Wrong Question",
+    "Spelling Mistake",
+    "Repeated MCQ",
+    "Other",
+]
+
+
+def _get_reports_conn():
+    os.makedirs(os.path.dirname(REPORTS_DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(REPORTS_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS Reported_MCQs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question_key TEXT UNIQUE NOT NULL,
+            question_id INTEGER,
+            subsubcat_id INTEGER DEFAULT 0,
+            subject_name TEXT DEFAULT '',
+            topic_name TEXT DEFAULT '',
+            question_text TEXT DEFAULT '',
+            option_a TEXT DEFAULT '',
+            option_b TEXT DEFAULT '',
+            option_c TEXT DEFAULT '',
+            option_d TEXT DEFAULT '',
+            correct_answer TEXT DEFAULT '',
+            explanation TEXT DEFAULT '',
+            reasons TEXT DEFAULT '',
+            notes_history TEXT DEFAULT '',
+            report_count INTEGER DEFAULT 1,
+            status TEXT DEFAULT 'open',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def _question_dedup_key(q):
+    qid = q.get("id")
+    if qid is not None and str(qid).strip() != "":
+        return f"qid_{qid}"
+    raw = "|".join([
+        str(q.get("subject_name", "")),
+        str(q.get("topic_name", "")),
+        str(q.get("question_text", "")).strip().lower(),
+        str(q.get("correct_answer", "")).strip().upper(),
+    ])
+    import hashlib
+    return "qhash_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _count_words(txt):
+    return len([w for w in (txt or "").strip().split() if w])
+
+
+def save_reported_mcq(q, selected_reasons, note_text):
+    qkey = _question_dedup_key(q)
+    qid = q.get("id") if str(q.get("id", "")).strip() != "" else None
+    ssid = int(q.get("subsubcat_id") or 0)
+    subj = str(q.get("subject_name") or "")
+    topic = str(q.get("topic_name") or "")
+    qtxt = str(q.get("question_text") or "")
+    oa = str(q.get("option_a") or "")
+    ob = str(q.get("option_b") or "")
+    oc = str(q.get("option_c") or "")
+    od = str(q.get("option_d") or "")
+    ans = str(q.get("correct_answer") or "")
+    exp = str(q.get("explanation") or "")
+
+    clean_reasons = [r.strip() for r in (selected_reasons or []) if r and r.strip()]
+    clean_note = " ".join((note_text or "").strip().split())
+    words = clean_note.split()
+    if len(words) > 20:
+        clean_note = " ".join(words[:20])
+    if not clean_reasons:
+        clean_reasons = ["Other"] if clean_note else ["Wrong Answer"]
+
+    conn = _get_reports_conn()
+    try:
+        existing = conn.execute(
+            "SELECT id, reasons, notes_history, report_count, status FROM Reported_MCQs WHERE question_key=?",
+            (qkey,),
+        ).fetchone()
+        if existing:
+            prev_reasons = [x.strip() for x in (existing["reasons"] or "").split(",") if x.strip()]
+            for r in clean_reasons:
+                if r not in prev_reasons:
+                    prev_reasons.append(r)
+            merged_reasons = ", ".join(prev_reasons)
+
+            prev_notes = [x.strip() for x in (existing["notes_history"] or "").split(" | ") if x.strip()]
+            if clean_note and clean_note not in prev_notes:
+                prev_notes.append(clean_note)
+            merged_notes = " | ".join(prev_notes)
+
+            new_cnt = int(existing["report_count"] or 1) + 1
+            new_status = "open" if existing["status"] == "resolved" else existing["status"]
+            conn.execute(
+                """
+                UPDATE Reported_MCQs
+                SET reasons=?, notes_history=?, report_count=?, status=?,
+                    question_text=?, option_a=?, option_b=?, option_c=?, option_d=?,
+                    correct_answer=?, explanation=?, updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (
+                    merged_reasons, merged_notes, new_cnt, new_status,
+                    qtxt, oa, ob, oc, od, ans, exp, existing["id"]
+                ),
+            )
+            conn.commit()
+            return "updated", new_cnt
+        else:
+            conn.execute(
+                """
+                INSERT INTO Reported_MCQs (
+                    question_key, question_id, subsubcat_id, subject_name, topic_name,
+                    question_text, option_a, option_b, option_c, option_d,
+                    correct_answer, explanation, reasons, notes_history, report_count, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open')
+                """,
+                (
+                    qkey, qid, ssid, subj, topic,
+                    qtxt, oa, ob, oc, od, ans, exp,
+                    ", ".join(clean_reasons), clean_note
+                ),
+            )
+            conn.commit()
+            return "created", 1
+    finally:
+        conn.close()
+
+
+
+
+def _ensure_custom_test_table(conn):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS Custom_Test_Runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subjects_summary TEXT DEFAULT '',
+            topics_count INTEGER DEFAULT 0,
+            requested_count INTEGER DEFAULT 20,
+            actual_count INTEGER DEFAULT 0,
+            correct_count INTEGER DEFAULT 0,
+            wrong_count INTEGER DEFAULT 0,
+            skipped_count INTEGER DEFAULT 0,
+            neg_marking INTEGER DEFAULT 0,
+            score REAL DEFAULT 0.0,
+            max_marks REAL DEFAULT 0.0,
+            accuracy_pct REAL DEFAULT 0.0,
+            time_used INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+
+
+def _get_user_conn_safe():
+    os.makedirs(os.path.dirname(USER_DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(USER_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    _ensure_custom_test_table(conn)
+    return conn
+
+
+def save_custom_test_run(
+    subjects_summary,
+    topics_count,
+    requested_count,
+    actual_count,
+    correct_count,
+    wrong_count,
+    skipped_count,
+    neg_marking,
+    score,
+    max_marks,
+    time_used,
+):
+    acc = (correct_count / (correct_count + wrong_count) * 100.0) if (correct_count + wrong_count) > 0 else 0.0
+    conn = _get_user_conn_safe()
+    try:
+        conn.execute(
+            """
+            INSERT INTO Custom_Test_Runs (
+                subjects_summary, topics_count, requested_count, actual_count,
+                correct_count, wrong_count, skipped_count, neg_marking,
+                score, max_marks, accuracy_pct, time_used
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(subjects_summary or ""),
+                int(topics_count or 0),
+                int(requested_count or 0),
+                int(actual_count or 0),
+                int(correct_count or 0),
+                int(wrong_count or 0),
+                int(skipped_count or 0),
+                1 if neg_marking else 0,
+                float(score),
+                float(max_marks),
+                float(acc),
+                int(time_used or 0),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestYourselfScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        from kivy.uix.togglebutton import ToggleButton
+
+        self._ToggleButton = ToggleButton
+        self.selected_cat_ids = set()
+        self.selected_topic_ids = set()
+        self.target_q_count = 40
+        self.neg_on = True
+        self.mode = "builder"  # "builder" | "running" | "summary" | "stats"
+
+        # Active test state
+        self.test_questions = []
+        self.test_index = 0
+        self.test_answered = False
+        self.test_correct = 0
+        self.test_wrong = 0
+        self.test_skipped = 0
+        self.test_requested = 40
+        self.test_subjects_label = ""
+        self.test_elapsed_sec = 0
+        self.test_timer_ev = None
+
+        wrap = BoxLayout(padding=12)
+        self.card = GlassCard(orientation="vertical", padding=14, spacing=8)
+
+        # Top Bar
+        top_bar = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        self.back_btn = ModernButton(text="< Home", size_hint_x=0.25, bg_color=(0.42, 0.44, 0.5, 1))
+        self.back_btn.bind(on_press=self._on_back_press)
+        self.hdr_lbl = Label(
+            text="[b]Test Yourself (All Subjects)[/b]",
+            markup=True, font_size=17, color=THEME["text"]
+        )
+        self.stats_nav_btn = ModernButton(
+            text="Custom Stats", size_hint_x=0.28, bg_color=(0.22, 0.42, 0.68, 1)
+        )
+        self.stats_nav_btn.bind(on_press=self._toggle_stats_view)
+        top_bar.add_widget(self.back_btn)
+        top_bar.add_widget(self.hdr_lbl)
+        top_bar.add_widget(self.stats_nav_btn)
+        self.card.add_widget(top_bar)
+
+        self.notice_lbl = WrapLabel(
+            text="", font_size=12, color=(0.82, 0.45, 0.08, 1), size_hint_y=None
+        )
+        self.card.add_widget(self.notice_lbl)
+
+        self.body_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
+        self.body_box = BoxLayout(orientation="vertical", spacing=8, size_hint_y=None)
+        self.body_box.bind(minimum_height=self.body_box.setter("height"))
+        self.body_scroll.add_widget(self.body_box)
+        self.card.add_widget(self.body_scroll)
+
+        wrap.add_widget(self.card)
+        self.add_widget(wrap)
+
+    def _on_back_press(self, instance):
+        self._stop_test_timer()
+        if self.mode in ("running", "summary", "stats"):
+            self.mode = "builder"
+            self._render_builder()
+        else:
+            goto(self.manager, "home", "right")
+
+    def _toggle_stats_view(self, instance):
+        self._stop_test_timer()
+        if self.mode == "stats":
+            self.mode = "builder"
+            self._render_builder()
+        else:
+            self.mode = "stats"
+            self._render_stats()
+
+    def _stop_test_timer(self):
+        if self.test_timer_ev:
+            self.test_timer_ev.cancel()
+            self.test_timer_ev = None
+
+    def _tick_test(self, dt):
+        self.test_elapsed_sec += 1
+
+    def on_pre_enter(self):
+        sync_theme()
+        self.card.refresh()
+        self.hdr_lbl.color = THEME["text"]
+        self.notice_lbl.color = THEME.get("subtext", (0.35, 0.45, 0.5, 1))
+        if self.mode == "stats":
+            self._render_stats()
+        elif self.mode == "builder":
+            self._render_builder()
+
+    def _fetch_subjects_and_topics(self):
+        conn = get_exam_conn()
+        if not conn:
+            return [], {}
+        try:
+            cats = [dict(r) for r in conn.execute("SELECT id, name FROM Categories ORDER BY id ASC").fetchall()]
+            rows = conn.execute(
+                """
+                SELECT ss.id AS topic_id, ss.name AS topic_name,
+                       sc.id AS subcat_id, sc.name AS subcat_name,
+                       c.id AS cat_id, c.name AS cat_name,
+                       COUNT(q.id) AS q_count
+                FROM SubSubcategories ss
+                JOIN Subcategories sc ON ss.subcat_id = sc.id
+                JOIN Categories c ON sc.cat_id = c.id
+                LEFT JOIN Questions q ON q.subsubcat_id = ss.id
+                GROUP BY ss.id
+                ORDER BY c.id ASC, sc.id ASC, ss.id ASC
+                """
+            ).fetchall()
+            topics_by_cat = {}
+            for r in rows:
+                d = dict(r)
+                topics_by_cat.setdefault(d["cat_id"], []).append(d)
+            return cats, topics_by_cat
+        finally:
+            conn.close()
+
+    def _available_question_count(self):
+        if not self.selected_topic_ids:
+            return 0
+        conn = get_exam_conn()
+        if not conn:
+            return 0
+        try:
+            placeholders = ",".join("?" for _ in self.selected_topic_ids)
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM Questions WHERE subsubcat_id IN ({placeholders})",
+                tuple(self.selected_topic_ids),
+            ).fetchone()
+            return int(row["cnt"] if row else 0)
+        finally:
+            conn.close()
+
+    def _render_builder(self):
+        self._stop_test_timer()
+        self.mode = "builder"
+        self.hdr_lbl.text = "[b]Test Yourself (All Subjects)[/b]"
+        self.stats_nav_btn.text = "Custom Stats"
+        self.body_box.clear_widgets()
+
+        cats, topics_by_cat = self._fetch_subjects_and_topics()
+        valid_cat_ids = {c["id"] for c in cats}
+        self.selected_cat_ids = {cid for cid in self.selected_cat_ids if cid in valid_cat_ids}
+
+        allowed_topic_ids = set()
+        for cid in self.selected_cat_ids:
+            for t in topics_by_cat.get(cid, []):
+                allowed_topic_ids.add(t["topic_id"])
+        self.selected_topic_ids = {tid for tid in self.selected_topic_ids if tid in allowed_topic_ids}
+
+        avail_q = self._available_question_count()
+        effective_q = min(self.target_q_count, avail_q) if avail_q > 0 else 0
+
+        self.notice_lbl.text = (
+            f"Subjects: {len(self.selected_cat_ids)}/{len(cats)}  |  "
+            f"Topics: {len(self.selected_topic_ids)}  |  "
+            f"Pool: {avail_q} MCQs  |  Test Marks: {effective_q}"
+        )
+
+        # 1. Subject Selection (min 1, up to all)
+        subj_hdr = BoxLayout(size_hint_y=None, height=34, spacing=6)
+        subj_hdr.add_widget(
+            Label(text="[b]1. Select Subjects (1 to All)[/b]", markup=True, font_size=14, color=THEME["text"])
+        )
+        b_all_sub = ModernButton(text="All Subjects", size_hint_x=0.34, bg_color=(0.18, 0.45, 0.66, 1))
+        b_all_sub.bind(on_press=lambda x: self._select_all_subjects(cats))
+        subj_hdr.add_widget(b_all_sub)
+        self.body_box.add_widget(subj_hdr)
+
+        for c in cats:
+            cid = c["id"]
+            tb = self._ToggleButton(
+                text=f"{c['name']} ({len(topics_by_cat.get(cid, []))} topics)",
+                state="down" if cid in self.selected_cat_ids else "normal",
+                size_hint_y=None, height=40, font_size=13
+            )
+            tb.bind(on_press=lambda inst, c_id=cid: self._toggle_subject(c_id))
+            self.body_box.add_widget(tb)
+
+        # 2. Topic Selection from Selected Subjects
+        self.body_box.add_widget(
+            Label(
+                text="[b]2. Select Topics from Chosen Subjects[/b]",
+                markup=True, font_size=14, color=THEME["text"], size_hint_y=None, height=30
+            )
+        )
+        if not self.selected_cat_ids:
+            self.body_box.add_widget(
+                Label(
+                    text="Select at least one subject above to choose topics.",
+                    font_size=12, color=THEME.get("subtext", (0.4, 0.45, 0.5, 1)), size_hint_y=None, height=28
+                )
+            )
+        else:
+            for cid in sorted(self.selected_cat_ids):
+                for t in topics_by_cat.get(cid, []):
+                    tid = t["topic_id"]
+                    ttb = self._ToggleButton(
+                        text=f"[{t['cat_name']}] {t['topic_name']} ({t['q_count']} Qs)",
+                        state="down" if tid in self.selected_topic_ids else "normal",
+                        size_hint_y=None, height=40, font_size=12
+                    )
+                    ttb.bind(on_press=lambda inst, t_id=tid: self._toggle_topic(t_id))
+                    self.body_box.add_widget(ttb)
+
+        # 3. Question Count (20 to 100) + Negative Marking (On / Off)
+        self.body_box.add_widget(
+            Label(
+                text=f"[b]3. Questions (20 - 100): Target {self.target_q_count}[/b]",
+                markup=True, font_size=14, color=THEME["text"], size_hint_y=None, height=30
+            )
+        )
+        cnt_row = BoxLayout(size_hint_y=None, height=40, spacing=6)
+        for preset in (20, 40, 60, 80, 100):
+            pb = self._ToggleButton(
+                text=str(preset),
+                state="down" if self.target_q_count == preset else "normal",
+                font_size=13, bold=True
+            )
+            pb.bind(on_press=lambda inst, val=preset: self._set_target_count(val))
+            cnt_row.add_widget(pb)
+        self.body_box.add_widget(cnt_row)
+
+        adj_row = BoxLayout(size_hint_y=None, height=38, spacing=8)
+        b_minus = ModernButton(text="-5", bg_color=(0.35, 0.38, 0.45, 1))
+        b_plus = ModernButton(text="+5", bg_color=(0.35, 0.38, 0.45, 1))
+        neg_btn = self._ToggleButton(
+            text="Negative Marking: ON (-0.25)" if self.neg_on else "Negative Marking: OFF",
+            state="down" if self.neg_on else "normal",
+            font_size=12, bold=True
+        )
+        b_minus.bind(on_press=lambda x: self._step_target_count(-5))
+        b_plus.bind(on_press=lambda x: self._step_target_count(5))
+        neg_btn.bind(on_press=lambda inst: self._toggle_neg_option())
+        adj_row.add_widget(b_minus)
+        adj_row.add_widget(b_plus)
+        adj_row.add_widget(neg_btn)
+        self.body_box.add_widget(adj_row)
+
+        start_btn = ModernButton(
+            text="Start Mixed Test",
+            size_hint_y=None, height=48, bg_color=(0.1, 0.58, 0.35, 1)
+        )
+        start_btn.bind(on_press=self._start_custom_test)
+        self.body_box.add_widget(start_btn)
+
+    def _select_all_subjects(self, cats):
+        all_ids = {c["id"] for c in cats}
+        if self.selected_cat_ids == all_ids:
+            self.selected_cat_ids.clear()
+            self.selected_topic_ids.clear()
+        else:
+            self.selected_cat_ids = set(all_ids)
+        self._render_builder()
+
+    def _toggle_subject(self, cid):
+        if cid in self.selected_cat_ids:
+            self.selected_cat_ids.remove(cid)
+        else:
+            self.selected_cat_ids.add(cid)
+        self._render_builder()
+
+    def _toggle_topic(self, tid):
+        if tid in self.selected_topic_ids:
+            self.selected_topic_ids.remove(tid)
+        else:
+            self.selected_topic_ids.add(tid)
+        self._render_builder()
+
+    def _set_target_count(self, val):
+        self.target_q_count = max(20, min(100, int(val)))
+        self._render_builder()
+
+    def _step_target_count(self, delta):
+        self.target_q_count = max(20, min(100, int(self.target_q_count) + int(delta)))
+        self._render_builder()
+
+    def _toggle_neg_option(self):
+        self.neg_on = not self.neg_on
+        self._render_builder()
+
+    def _start_custom_test(self, instance):
+        import random
+
+        if not self.selected_cat_ids:
+            self.notice_lbl.text = "Select at least 1 subject first."
+            return
+        if not self.selected_topic_ids:
+            self.notice_lbl.text = "Select at least 1 topic from your chosen subjects."
+            return
+
+        conn = get_exam_conn()
+        if not conn:
+            self.notice_lbl.text = "Could not open exam_bank.db."
+            return
+        try:
+            placeholders = ",".join("?" for _ in self.selected_topic_ids)
+            rows = conn.execute(
+                f"""
+                SELECT q.id, q.subsubcat_id, q.question_text, q.option_a, q.option_b,
+                       q.option_c, q.option_d, q.correct_answer, q.explanation,
+                       c.name AS cat_name
+                FROM Questions q
+                JOIN SubSubcategories ss ON q.subsubcat_id = ss.id
+                JOIN Subcategories sc ON ss.subcat_id = sc.id
+                JOIN Categories c ON sc.cat_id = c.id
+                WHERE q.subsubcat_id IN ({placeholders})
+                """,
+                tuple(self.selected_topic_ids),
+            ).fetchall()
+            pool = [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+        if not pool:
+            self.notice_lbl.text = "No MCQs found in the selected topics."
+            return
+
+        requested = max(20, min(100, int(self.target_q_count)))
+        actual_limit = min(requested, len(pool))
+        random.shuffle(pool)
+        self.test_questions = pool[:actual_limit]
+
+        self.test_requested = requested
+        self.test_index = 0
+        self.test_answered = False
+        self.test_correct = 0
+        self.test_wrong = 0
+        self.test_skipped = 0
+        self.test_elapsed_sec = 0
+        self.test_subjects_label = ", ".join(sorted({q.get("cat_name", "") for q in self.test_questions if q.get("cat_name")}))
+        self.mode = "running"
+
+        if actual_limit < requested:
+            self.notice_lbl.text = f"Using {actual_limit} available MCQs (requested {requested}). Total marks: {actual_limit}."
+        else:
+            self.notice_lbl.text = f"Mixed Test: {actual_limit} MCQs | Max Marks: {actual_limit} | Neg: {'ON' if self.neg_on else 'OFF'}"
+
+        self._stop_test_timer()
+        self.test_timer_ev = Clock.schedule_interval(self._tick_test, 1)
+        self._render_test_question()
+
+    def _render_test_question(self):
+        self.body_box.clear_widgets()
+        total_q = len(self.test_questions)
+        q = self.test_questions[self.test_index]
+        self.test_answered = False
+        self.hdr_lbl.text = f"[b]Mixed Q {self.test_index + 1} / {total_q}[/b]"
+
+        q_lbl = WrapLabel(
+            text=f"[{q.get('cat_name', 'Mixed')}] Q{self.test_index + 1}. {q['question_text']}",
+            font_size=15, bold=True, color=THEME["text"], size_hint_y=None
+        )
+        self.body_box.add_widget(q_lbl)
+
+        exp_lbl = WrapLabel(text="", font_size=12, color=(0.1, 0.5, 0.25, 1), size_hint_y=None)
+        opt_btns = {}
+
+        def _choose_opt(chosen_key):
+            if self.test_answered:
+                return
+            self.test_answered = True
+            correct = (q.get("correct_answer") or "").strip().upper()
+            if chosen_key == correct:
+                self.test_correct += 1
+                opt_btns[chosen_key].set_bg((0.12, 0.6, 0.32, 1))
+                exp_lbl.text = f"Correct! {q.get('explanation') or ''}"
+            else:
+                self.test_wrong += 1
+                opt_btns[chosen_key].set_bg((0.75, 0.22, 0.2, 1))
+                if correct in opt_btns:
+                    opt_btns[correct].set_bg((0.12, 0.6, 0.32, 1))
+                pen_note = f" (-{NEG_MARK_PENALTY})" if self.neg_on else ""
+                exp_lbl.text = f"Wrong{pen_note}. Answer: {correct}. {q.get('explanation') or ''}"
+
+        for k, col_name in (("A", "option_a"), ("B", "option_b"), ("C", "option_c"), ("D", "option_d")):
+            btn = ModernButton(
+                text=f"{k}. {q.get(col_name, '')}",
+                size_hint_y=None, height=48, bg_color=(0.16, 0.42, 0.65, 1)
+            )
+            btn.bind(on_press=lambda inst, key=k: _choose_opt(key))
+            opt_btns[k] = btn
+            self.body_box.add_widget(btn)
+
+        self.body_box.add_widget(exp_lbl)
+
+        nav_row = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        b_skip = ModernButton(text="Skip", bg_color=(0.45, 0.45, 0.5, 1))
+        is_last = self.test_index >= total_q - 1
+        b_next = ModernButton(
+            text="Finish Test" if is_last else "Next >",
+            bg_color=(0.1, 0.58, 0.35, 1)
+        )
+        b_skip.bind(on_press=lambda x: self._advance_test(skipped=True))
+        b_next.bind(on_press=lambda x: self._advance_test(skipped=False))
+        nav_row.add_widget(b_skip)
+        nav_row.add_widget(b_next)
+        self.body_box.add_widget(nav_row)
+
+    def _advance_test(self, skipped=False):
+        if skipped and not self.test_answered:
+            self.test_skipped += 1
+        if self.test_index + 1 < len(self.test_questions):
+            self.test_index += 1
+            self._render_test_question()
+        else:
+            self._finish_custom_test()
+
+    def _finish_custom_test(self):
+        self._stop_test_timer()
+        self.mode = "summary"
+        actual_q = len(self.test_questions)
+        penalty = (self.test_wrong * NEG_MARK_PENALTY) if self.neg_on else 0.0
+        final_score = float(self.test_correct) - float(penalty)
+        max_marks = float(actual_q)
+
+        save_custom_test_run(
+            subjects_summary=self.test_subjects_label,
+            topics_count=len(self.selected_topic_ids),
+            requested_count=self.test_requested,
+            actual_count=actual_q,
+            correct_count=self.test_correct,
+            wrong_count=self.test_wrong,
+            skipped_count=self.test_skipped,
+            neg_marking=self.neg_on,
+            score=final_score,
+            max_marks=max_marks,
+            time_used=self.test_elapsed_sec,
+        )
+
+        self.hdr_lbl.text = "[b]Custom Test Completed[/b]"
+        self.body_box.clear_widgets()
+
+        mins, secs = divmod(self.test_elapsed_sec, 60)
+        summary_txt = (
+            f"[b]Score: {final_score:.2f} / {max_marks:.0f}[/b]\n"
+            f"Right: {self.test_correct}  |  Wrong: {self.test_wrong}  |  Skipped: {self.test_skipped}\n"
+            f"Negative Marking: {'ON (-0.25)' if self.neg_on else 'OFF'}  |  Time: {mins:02d}:{secs:02d}\n"
+            f"Subjects: {self.test_subjects_label or '-'}"
+        )
+        self.body_box.add_widget(
+            WrapLabel(text=summary_txt, markup=True, font_size=14, color=THEME["text"], size_hint_y=None)
+        )
+
+        b_stats = ModernButton(text="View Custom Stats", size_hint_y=None, height=46, bg_color=(0.22, 0.42, 0.68, 1))
+        b_again = ModernButton(text="Build Another Test", size_hint_y=None, height=46, bg_color=(0.1, 0.58, 0.35, 1))
+        b_stats.bind(on_press=lambda x: self._render_stats())
+        b_again.bind(on_press=lambda x: self._render_builder())
+        self.body_box.add_widget(b_stats)
+        self.body_box.add_widget(b_again)
+
+    def _render_stats(self):
+        self.mode = "stats"
+        self.hdr_lbl.text = "[b]Test Yourself Stats[/b]"
+        self.stats_nav_btn.text = "Builder"
+        self.body_box.clear_widgets()
+
+        conn = _get_user_conn_safe()
+        try:
+            agg = conn.execute(
+                """
+                SELECT COUNT(*) AS runs,
+                       COALESCE(AVG(accuracy_pct), 0.0) AS avg_acc,
+                       COALESCE(MAX(score), 0.0) AS best_score
+                FROM Custom_Test_Runs
+                """
+            ).fetchone()
+            recent = conn.execute(
+                "SELECT * FROM Custom_Test_Runs ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+        finally:
+            conn.close()
+
+        runs_cnt = int(agg["runs"] if agg else 0)
+        avg_acc = float(agg["avg_acc"] if agg else 0.0)
+        best_sc = float(agg["best_score"] if agg else 0.0)
+
+        self.notice_lbl.text = (
+            f"Custom Tests: {runs_cnt}  |  Avg Accuracy: {avg_acc:.1f}%  |  Best Score: {best_sc:.2f}"
+        )
+
+        if not recent:
+            self.body_box.add_widget(
+                Label(
+                    text="No custom tests recorded yet. Build one to see separate stats here.",
+                    font_size=13, color=THEME.get("subtext", (0.4, 0.45, 0.5, 1)), size_hint_y=None, height=36
+                )
+            )
+            return
+
+        for r in recent:
+            neg_str = "Neg ON" if r["neg_marking"] else "Neg OFF"
+            line = (
+                f"[b]Score {r['score']:.2f} / {r['max_marks']:.0f}[/b] ({r['accuracy_pct']:.1f}%) · {neg_str}\n"
+                f"Right {r['correct_count']} / Wrong {r['wrong_count']} / Skip {r['skipped_count']} · {r['created_at']}\n"
+                f"Subjects: {r['subjects_summary'] or '-'}"
+            )
+            self.body_box.add_widget(
+                WrapLabel(text=line, markup=True, font_size=12, color=THEME["text"], size_hint_y=None)
+            )
+
 # --- SCREEN 3: QUIZ ENGINE (TIMER + NEGATIVE MARKING + STRICT ASC ORDER) ---
 class QuizScreen(Screen):
     def __init__(self, **kwargs):
@@ -639,6 +1786,9 @@ class QuizScreen(Screen):
         self.index = 0
         self.session_log = []  # Stores full review data
         self.topic_name = ""
+        self.subject_name = "General"
+        self.questions_data = []
+        self.ssid = 0
         self.subject_name = ""
         self.ssid = 0
         self.back_screen = "home"
@@ -669,8 +1819,19 @@ class QuizScreen(Screen):
         top.add_widget(neg_box)
         self.card.add_widget(top)
 
-        self.progress_lbl = Label(text="Q 1 / 1", size_hint_y=None, height=24, bold=True, color=THEME["subtext"])
-        self.card.add_widget(self.progress_lbl)
+        prog_row = BoxLayout(size_hint_y=None, height=34, spacing=8)
+        self.progress_lbl = Label(
+            text="Q 1 / 1", size_hint_x=0.74, height=34, bold=True,
+            color=THEME["subtext"], halign="left", valign="middle"
+        )
+        self.progress_lbl.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
+        self.report_btn = ModernButton(
+            text="Report", size_hint_x=0.26, height=32, bg_color=(0.75, 0.25, 0.18, 1)
+        )
+        self.report_btn.bind(on_press=self.open_report_popup)
+        prog_row.add_widget(self.progress_lbl)
+        prog_row.add_widget(self.report_btn)
+        self.card.add_widget(prog_row)
 
         # Scrollable Question + Options
         scroll = ScrollView()
@@ -705,6 +1866,102 @@ class QuizScreen(Screen):
 
         wrap.add_widget(self.card)
         self.add_widget(wrap)
+
+    def open_report_popup(self, instance=None):
+        if not self.questions or self.index >= len(self.questions):
+            return
+        q = self.questions[self.index]
+        from kivy.uix.boxlayout import BoxLayout
+        from kivy.uix.togglebutton import ToggleButton
+        from kivy.uix.textinput import TextInput
+        from kivy.uix.label import Label
+        from kivy.uix.popup import Popup
+
+        box = BoxLayout(orientation="vertical", padding=12, spacing=8)
+        qid_disp = q.get("id") if q.get("id") is not None else "N/A"
+        box.add_widget(
+            Label(
+                text=f"Report Question (ID: {qid_disp}) — Select reason(s):",
+                size_hint_y=None, height=26, bold=True, color=(1, 1, 1, 1)
+            )
+        )
+
+        reason_grid = BoxLayout(orientation="vertical", spacing=6, size_hint_y=None, height=160)
+        reason_toggles = {}
+        row1 = BoxLayout(spacing=6, size_hint_y=None, height=48)
+        row2 = BoxLayout(spacing=6, size_hint_y=None, height=48)
+        row3 = BoxLayout(spacing=6, size_hint_y=None, height=48)
+        for idx, rname in enumerate(REPORT_REASONS):
+            tb = ToggleButton(text=rname, font_size=12, size_hint_y=None, height=46)
+            reason_toggles[rname] = tb
+            if idx < 2:
+                row1.add_widget(tb)
+            elif idx < 4:
+                row2.add_widget(tb)
+            else:
+                row3.add_widget(tb)
+        reason_grid.add_widget(row1)
+        reason_grid.add_widget(row2)
+        reason_grid.add_widget(row3)
+        box.add_widget(reason_grid)
+
+        wc_lbl = Label(
+            text="Custom error note (max 20 words): 0 / 20 words",
+            size_hint_y=None, height=24, font_size=12, color=(0.85, 0.9, 0.95, 1)
+        )
+        box.add_widget(wc_lbl)
+
+        note_in = TextInput(
+            hint_text="Optional extra detail (up to 20 words)...",
+            multiline=True, size_hint_y=None, height=68, font_size=13
+        )
+
+        def _on_note_text(inst, val):
+            words = val.split()
+            if len(words) > 20:
+                clipped = " ".join(words[:20])
+                if val.endswith(" "):
+                    clipped += " "
+                inst.text = clipped
+                words = inst.text.split()
+            wc_lbl.text = f"Custom error note (max 20 words): {len(words)} / 20 words"
+
+        note_in.bind(text=_on_note_text)
+        box.add_widget(note_in)
+
+        status_lbl = Label(text="", size_hint_y=None, height=22, font_size=12, color=(1, 0.85, 0.3, 1))
+        box.add_widget(status_lbl)
+
+        btn_row = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        cancel_btn = ModernButton(text="Cancel", bg_color=(0.35, 0.35, 0.4, 1))
+        submit_btn = ModernButton(text="Submit Report", bg_color=(0.12, 0.58, 0.35, 1))
+        btn_row.add_widget(cancel_btn)
+        btn_row.add_widget(submit_btn)
+        box.add_widget(btn_row)
+
+        pop = Popup(title="Report MCQ", content=box, size_hint=(0.92, 0.72))
+        cancel_btn.bind(on_press=pop.dismiss)
+
+        def _do_submit(btn_inst):
+            chosen = [r for r, tb in reason_toggles.items() if tb.state == "down"]
+            note_val = note_in.text.strip()
+            if not chosen and not note_val:
+                status_lbl.text = "Select a reason or type a short note (<=20 words)."
+                return
+            if _count_words(note_val) > 20:
+                status_lbl.text = "Note must be 20 words or fewer."
+                return
+            mode, cnt = save_reported_mcq(q, chosen, note_val)
+            if hasattr(self, "report_btn"):
+                self.report_btn.text = f"Reported ({cnt})"
+                self.report_btn.set_bg((0.35, 0.45, 0.55, 1))
+            pop.dismiss()
+            if hasattr(self, "exp_lbl"):
+                tag = "Updated existing report" if mode == "updated" else "Report saved"
+                self.exp_lbl.text = f"{tag} for Q ID {qid_disp} (Total reports on this MCQ: {cnt})."
+
+        submit_btn.bind(on_press=_do_submit)
+        pop.open()
 
     def _toggle_neg(self, inst, val):
         self.neg_marking = bool(val)
@@ -873,12 +2130,73 @@ class QuizScreen(Screen):
             session_log=self.session_log,
             neg_marking=self.neg_marking,
             time_used=time_used,
+            subject_name=self.subject_name,
+            questions_data=self.questions,
+            ssid=self.ssid,
         )
         goto(self.manager, "result", "left")
 
     def quit_quiz(self, instance):
         self._stop_timer()
         goto(self.manager, self.back_screen, "right")
+
+
+QUIZ_RATING_TAGS = [
+    "Exam-Level",
+    "Too Easy",
+    "Too Tough",
+    "Good Explanation",
+]
+
+
+def _ensure_quiz_ratings_table(conn):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS Quiz_Ratings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            quiz_key TEXT UNIQUE NOT NULL,
+            ssid INTEGER DEFAULT 0,
+            subject_name TEXT DEFAULT '',
+            topic_name TEXT DEFAULT '',
+            stars INTEGER NOT NULL,
+            tags TEXT DEFAULT '',
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+
+
+def save_quiz_rating(ssid, subject_name, topic_name, stars, tags):
+    s_val = int(stars)
+    if s_val < 1 or s_val > 5:
+        raise ValueError("Stars must be between 1 and 5")
+    ssid_int = int(ssid or 0)
+    subj_str = str(subject_name or "").strip()
+    topic_str = str(topic_name or "").strip()
+    clean_tags = [t.strip() for t in (tags or []) if t and t.strip()]
+    qkey = f"quiz_{ssid_int}_{topic_str.lower()}" if ssid_int else f"topic_{topic_str.lower()}"
+
+    conn = _get_reports_conn()
+    try:
+        _ensure_quiz_ratings_table(conn)
+        conn.execute(
+            """
+            INSERT INTO Quiz_Ratings (quiz_key, ssid, subject_name, topic_name, stars, tags, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(quiz_key) DO UPDATE SET
+                ssid=excluded.ssid,
+                subject_name=excluded.subject_name,
+                topic_name=excluded.topic_name,
+                stars=excluded.stars,
+                tags=excluded.tags,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            (qkey, ssid_int, subj_str, topic_str, s_val, ", ".join(clean_tags)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # --- SCREEN 4: RESULT SCREEN ---
@@ -900,6 +2218,11 @@ class ResultScreen(Screen):
         )
 
 
+        self.rate_btn = ModernButton(
+            text="Rate Quiz", size_hint_y=None, height=48, bg_color=(0.82, 0.48, 0.08, 1)
+        )
+        self.rate_btn.bind(on_press=self.open_rate_popup)
+
         b_rev = ModernButton(text="Review All Answers", size_hint_y=None, height=54, bg_color=(0.12, 0.45, 0.78, 1))
         b_rev.bind(on_press=self.open_review)
 
@@ -909,7 +2232,13 @@ class ResultScreen(Screen):
         b_home = ModernButton(text="Back to Home", size_hint_y=None, height=50, bg_color=(0.42, 0.44, 0.5, 1))
         b_home.bind(on_press=lambda x: goto(self.manager, "home", "right"))
         
-        for w in (self.hdr, self.score_lbl, self.detail_lbl, self.sync_lbl, b_rev, b_perf, b_home):
+        self.save_note_lbl = WrapLabel(
+            text="", font_size=13, color=(0.14, 0.52, 0.38, 1), halign="center", size_hint_y=None
+        )
+        self.b_save_notes = ModernButton(text="Save Notes", size_hint_y=None, height=50, bg_color=(0.15, 0.52, 0.56, 1))
+        self.b_save_notes.bind(on_press=self.save_current_quiz_notes)
+
+        for w in (self.hdr, self.score_lbl, self.detail_lbl, self.sync_lbl, self.save_note_lbl, self.b_save_notes, self.rate_btn, b_rev, b_perf, b_home):
             self.card.add_widget(w)
         wrap.add_widget(self.card)
         self.add_widget(wrap)
@@ -923,9 +2252,119 @@ class ResultScreen(Screen):
         self.hdr.color = THEME["text"]
         self.detail_lbl.color = THEME["text"]
 
-    def show_results(self, topic_name, session_log, neg_marking, time_used):
+    def open_rate_popup(self, instance=None):
+        from kivy.uix.boxlayout import BoxLayout
+        from kivy.uix.togglebutton import ToggleButton
+        from kivy.uix.label import Label
+        from kivy.uix.popup import Popup
+
+        box = BoxLayout(orientation="vertical", padding=14, spacing=10)
+        title_topic = self.topic_name or "This Quiz"
+        box.add_widget(
+            Label(
+                text=f"[b]{title_topic}[/b]",
+                markup=True, size_hint_y=None, height=26, font_size=15, color=(1, 1, 1, 1)
+            )
+        )
+
+        star_status = Label(
+            text="Tap a score: 1 to 5",
+            size_hint_y=None, height=22, font_size=13, bold=True, color=(1, 0.82, 0.25, 1)
+        )
+        box.add_widget(star_status)
+
+        star_btns = {}
+        selected_stars = {"val": 0}
+        star_row = BoxLayout(spacing=8, size_hint_y=None, height=46)
+
+        def _pick_stars(n):
+            selected_stars["val"] = n
+            star_status.text = f"Score: {n} / 5"
+            for idx, sb in star_btns.items():
+                sb.state = "down" if idx <= n else "normal"
+
+        for i in range(1, 6):
+            sb = ToggleButton(text=str(i), font_size=16, bold=True, size_hint_y=None, height=44)
+            sb.bind(on_press=lambda inst, val=i: _pick_stars(val))
+            star_btns[i] = sb
+            star_row.add_widget(sb)
+        box.add_widget(star_row)
+
+        box.add_widget(
+            Label(
+                text="Optional tags:",
+                size_hint_y=None, height=22, font_size=13, color=(0.85, 0.9, 0.95, 1)
+            )
+        )
+
+        tag_toggles = {}
+        t_row1 = BoxLayout(spacing=8, size_hint_y=None, height=44)
+        t_row2 = BoxLayout(spacing=8, size_hint_y=None, height=44)
+
+        def _on_tag_press(inst, tname):
+            if inst.state != "down":
+                return
+            if tname == "Too Easy" and "Too Tough" in tag_toggles:
+                tag_toggles["Too Tough"].state = "normal"
+            elif tname == "Too Tough" and "Too Easy" in tag_toggles:
+                tag_toggles["Too Easy"].state = "normal"
+
+        for idx, tname in enumerate(QUIZ_RATING_TAGS):
+            tb = ToggleButton(text=tname, font_size=12, size_hint_y=None, height=42)
+            tb.bind(on_press=lambda inst, name=tname: _on_tag_press(inst, name))
+            tag_toggles[tname] = tb
+            if idx < 2:
+                t_row1.add_widget(tb)
+            else:
+                t_row2.add_widget(tb)
+        box.add_widget(t_row1)
+        box.add_widget(t_row2)
+
+        msg_lbl = Label(text="", size_hint_y=None, height=22, font_size=12, color=(1, 0.85, 0.3, 1))
+        box.add_widget(msg_lbl)
+
+        act_row = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        skip_btn = ModernButton(text="Skip", bg_color=(0.35, 0.35, 0.4, 1))
+        save_btn = ModernButton(text="Submit", bg_color=(0.12, 0.58, 0.35, 1))
+        act_row.add_widget(skip_btn)
+        act_row.add_widget(save_btn)
+        box.add_widget(act_row)
+
+        pop = Popup(title="Rate Quiz", content=box, size_hint=(0.92, 0.68))
+        skip_btn.bind(on_press=pop.dismiss)
+
+        def _do_save(btn_inst):
+            if selected_stars["val"] < 1:
+                msg_lbl.text = "Pick 1 to 5 first (or tap Skip)."
+                return
+            chosen_tags = [t for t, tb in tag_toggles.items() if tb.state == "down"]
+            save_quiz_rating(
+                ssid=getattr(self, "ssid", 0),
+                subject_name=getattr(self, "subject_name", ""),
+                topic_name=getattr(self, "topic_name", ""),
+                stars=selected_stars["val"],
+                tags=chosen_tags,
+            )
+            if hasattr(self, "rate_btn"):
+                tag_suffix = f" · {', '.join(chosen_tags)}" if chosen_tags else ""
+                self.rate_btn.text = f"Rated {selected_stars['val']}/5{tag_suffix}"
+                self.rate_btn.set_bg((0.18, 0.55, 0.35, 1))
+            pop.dismiss()
+
+        save_btn.bind(on_press=_do_save)
+        pop.open()
+
+    def show_results(self, topic_name, session_log, neg_marking, time_used, subject_name="General", questions_data=None, ssid=0):
+        if hasattr(self, "rate_btn"):
+            self.rate_btn.text = "Rate Quiz"
+            self.rate_btn.set_bg((0.82, 0.48, 0.08, 1))
         self.topic_name = topic_name
         self.session_log = session_log
+        self.subject_name = subject_name or "General"
+        self.questions_data = questions_data or []
+        self.ssid = ssid or 0
+        self.save_note_lbl.text = ""
+        self.b_save_notes.text = f"Save Notes ({len(self.questions_data)} MCQs)"
 
         total = len(session_log)
         right = sum(1 for x in session_log if x["status"] == "right")
@@ -947,6 +2386,44 @@ class ResultScreen(Screen):
         )
         self._submit_score_async(topic_name, final_score)
 
+    def save_current_quiz_notes(self, instance):
+        if not self.questions_data:
+            self.save_note_lbl.text = "No MCQs available to save for this quiz."
+            return
+        note_key = f"ssid_{self.ssid}" if self.ssid else f"topic_{self.topic_name.strip().lower()}"
+        if is_notes_paid_for_quiz(self.ssid) and not is_note_unlocked(note_key):
+            self._show_premium_notes_popup(note_key)
+            return
+        save_quiz_notes(
+            note_key=note_key,
+            subject_name=self.subject_name,
+            topic_name=self.topic_name,
+            questions_list=self.questions_data,
+            price_inr=NOTES_CHAPTER_PRICE_INR,
+            is_unlocked=1,
+        )
+        self.save_note_lbl.text = f"Saved {len(self.questions_data)} MCQs to Saved Notes!"
+        self.b_save_notes.text = "Saved to Notes"
+
+    def _show_premium_notes_popup(self, note_key):
+        box = BoxLayout(orientation="vertical", padding=16, spacing=12)
+        msg = (
+            f"[b]Unlock Chapter Notes (₹{NOTES_CHAPTER_PRICE_INR})[/b]\n"
+            f"Save all {len(self.questions_data)} MCQs of '{self.topic_name}' inside your Saved Notes Vault."
+        )
+        box.add_widget(
+            WrapLabel(
+                text=msg,
+                markup=True,
+                halign="center",
+                size_hint_y=None,
+            )
+        )
+        close_btn = ModernButton(text="Close", size_hint_y=None, height=44, bg_color=(0.36, 0.45, 0.52, 1))
+        box.add_widget(close_btn)
+        pop = Popup(title="Premium Chapter Notes", content=box, size_hint=(0.86, 0.42))
+        close_btn.bind(on_press=pop.dismiss)
+        pop.open()
     def open_review(self, instance):
         rev = self.manager.get_screen("review")
         rev.load_review(self.topic_name, self.session_log)
@@ -1470,8 +2947,8 @@ class AboutAuthorScreen(Screen):
         ("Name", "Prabhjot Singh"),
         ("Age", "24"),
         ("Address", "Sri Muktsar Sahib, Punjab"),
-        ("Email", "email id"),
-        ("Telegram Channel", "telegram link"),
+        ("Email", "pharmpunjab@gmail.com"),
+        ("Telegram Channel", "t.me/pharmacyquizzz"),
     ]
     ABOUT_PARAGRAPH = (
         "Created by Prabhjot Singh from Sri Muktsar Sahib, Punjab, holding D.Pharm and B.Pharm "
@@ -1539,13 +3016,13 @@ class AboutAuthorScreen(Screen):
         self.add_widget(wrap)
 
     def _copy_telegram(self, instance):
+        link = "https://t.me/pharmacyquizzz"
         try:
-            from kivy.core.clipboard import Clipboard
-            Clipboard.copy("telegram link")
-            self.copy_status.text = "Copied Telegram link to clipboard."
+            Clipboard.copy(link)
         except Exception:
-            self.copy_status.text = "Telegram link: telegram link"
-
+            pass
+        if hasattr(self, "copy_status"):
+            self.copy_status.text = f"Copied link: {link}"
     def on_pre_enter(self):
         sync_theme()
         self.card.refresh()
@@ -1581,6 +3058,10 @@ class StudentApp(App):
         sm = ScreenManager()
         for cls, name in (
             (HomeScreen, "home"),
+            (SubjectsScreen, "subjects"),
+            (TestYourselfScreen, "test_yourself"),
+            (SavedNotesScreen, "saved_notes"),
+            (NotesReaderScreen, "notes_reader"),
             (BrowserScreen, "browser"),
             (QuizScreen, "quiz"),
             (ResultScreen, "result"),
@@ -1593,7 +3074,26 @@ class StudentApp(App):
             sm.add_widget(cls(name=name))
         return sm
 
+    def _enable_flag_secure(self):
+        if "ANDROID_ARGUMENT" not in os.environ:
+            return
+        try:
+            from jnius import autoclass
+            from android.runnable import run_on_ui_thread
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
+
+            @run_on_ui_thread
+            def _set_secure():
+                win = PythonActivity.mActivity.getWindow()
+                win.addFlags(LayoutParams.FLAG_SECURE)
+
+            _set_secure()
+        except Exception:
+            pass
+
     def on_start(self):
+        self._enable_flag_secure()
         Clock.schedule_once(self._check_first_run_profile, 0.3)
 
     def _check_first_run_profile(self, dt):
