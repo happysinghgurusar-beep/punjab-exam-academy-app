@@ -38,13 +38,11 @@ jobs:
           pip install --upgrade pip
           pip install buildozer cython==0.29.36 virtualenv
 
-      - name: Cache Buildozer build files
+      - name: Cache Buildozer SDK/NDK/p4a files
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.buildozer
-            .buildozer
-          key: buildozer-v3-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          path: ~/.buildozer
+          key: buildozer-sdk-v4-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
 
       - name: Install Android SDK cmdline-tools, platform-33, and build-tools
         run: |
@@ -65,6 +63,7 @@ jobs:
 
       - name: Build APK with Buildozer
         run: |
+          rm -rf .buildozer
           buildozer android debug
 
       - name: Upload APK artifact
