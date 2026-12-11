@@ -5,6 +5,13 @@ import traceback
 import json
 import threading
 from kivy.app import App
+from kivy.uix.spinner import Spinner
+import ui_kit
+Popup = ui_kit.SafePopup
+from kivy.metrics import dp, sp
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.widget import Widget
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.graphics import Color, RoundedRectangle
@@ -14,7 +21,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
 from kivy.uix.button import Button
 from kivy.uix.switch import Switch
-from kivy.uix.popup import Popup
+Popup = ui_kit.SafePopup
 from kivy.uix.progressbar import ProgressBar
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
 from splash_screen import SplashScreen
@@ -67,10 +74,53 @@ THEME = {
 }
 
 
-def goto(manager, screen_name, direction="left"):
+NAV_STACK = []
+TOP_TABS = {"home", "subjects", "profile", "quiz_hub", "quiz_tab"}
+
+
+def goto(manager, screen_name, direction="left", record_history=True):
+    cur = getattr(manager, "current", None)
+    if screen_name in TOP_TABS:
+        # Landing on any top-level tab always clears button history
+        NAV_STACK.clear()
+    elif record_history and cur and cur != screen_name and cur != "splash":
+        if direction == "left":
+            # Never store a screen more than once
+            if cur in NAV_STACK:
+                NAV_STACK.remove(cur)
+            if screen_name in NAV_STACK:
+                NAV_STACK.remove(screen_name)
+            NAV_STACK.append(cur)
+        elif direction == "right":
+            if NAV_STACK and NAV_STACK[-1] == screen_name:
+                NAV_STACK.pop()
     manager.transition = SlideTransition(direction=direction)
     manager.current = screen_name
 
+
+def go_back(manager, fallback="home"):
+    cur = getattr(manager, "current", None)
+    if cur == "quiz":
+        q_scr = manager.get_screen("quiz")
+        if hasattr(q_scr, "_stop_timer"):
+            q_scr._stop_timer()
+    if NAV_STACK:
+        target = NAV_STACK.pop()
+        if target == cur and NAV_STACK:
+            target = NAV_STACK.pop()
+        if target in TOP_TABS:
+            NAV_STACK.clear()
+        goto(manager, target, "right", record_history=False)
+        return True
+    if cur in TOP_TABS and cur != "home":
+        NAV_STACK.clear()
+        goto(manager, "home", "right", record_history=False)
+        return True
+    if cur == "home":
+        return False
+    NAV_STACK.clear()
+    goto(manager, fallback or "home", "right", record_history=False)
+    return True
 
 # --- DATABASE LAYER ---
 def init_user_db():
@@ -90,6 +140,27 @@ def init_user_db():
     conn.commit()
     _ensure_stats_schema(conn)
     conn.close()
+API_BASE_URL = "https://Happysingh.pythonanywhere.com"
+APP_VERSION = "1.0"
+
+
+def _get_ssl_context():
+    import ssl as _ssl
+    try:
+        import certifi as _certifi
+        return _ssl.create_default_context(cafile=_certifi.where())
+    except Exception:
+        return _ssl._create_unverified_context()
+
+
+def normalize_rx_username(raw_name):
+    cleaned = re.sub(r"[^a-z0-9_]", "", (raw_name or "").strip().lower())
+    suffix = re.sub(r"^rx_+", "", cleaned) if cleaned.startswith("rx_") else cleaned
+    if len(suffix) < 3 or len(suffix) > 16:
+        return ""
+    return f"rx_{suffix}"
+
+
 def get_user_profile():
     conn = sqlite3.connect(USER_DB_PATH)
     c = conn.cursor()
@@ -105,66 +176,429 @@ def get_user_profile():
         "device_id": meta.get("device_id", ""),
         "username": meta.get("username", ""),
         "display_name": meta.get("display_name", ""),
+        "is_premium": int(meta.get("is_premium", "0") or 0),
+        "premium_expiry": meta.get("premium_expiry", ""),
+        "profile_synced": int(meta.get("profile_synced", "0") or 0),
     }
 
 
-def save_user_profile(username, display_name):
+def save_user_profile(
+    username,
+    display_name,
+    device_id=None,
+    is_premium=None,
+    premium_expiry=None,
+    profile_synced=None,
+):
     conn = sqlite3.connect(USER_DB_PATH)
     c = conn.cursor()
     c.execute("CREATE TABLE IF NOT EXISTS App_Meta (k TEXT PRIMARY KEY, v TEXT)")
     c.execute("INSERT OR REPLACE INTO App_Meta (k, v) VALUES ('username', ?)", (username,))
     c.execute("INSERT OR REPLACE INTO App_Meta (k, v) VALUES ('display_name', ?)", (display_name,))
+    if device_id is not None:
+        c.execute("INSERT OR REPLACE INTO App_Meta (k, v) VALUES ('device_id', ?)", (str(device_id),))
+    if is_premium is not None:
+        c.execute("INSERT OR REPLACE INTO App_Meta (k, v) VALUES ('is_premium', ?)", (str(int(is_premium)),))
+    if premium_expiry is not None:
+        c.execute("INSERT OR REPLACE INTO App_Meta (k, v) VALUES ('premium_expiry', ?)", (str(premium_expiry),))
+    if profile_synced is not None:
+        c.execute("INSERT OR REPLACE INTO App_Meta (k, v) VALUES ('profile_synced', ?)", (str(int(profile_synced)),))
     conn.commit()
     conn.close()
 
 
-def open_profile_popup(on_saved=None):
-    prof = get_user_profile()
-    box = BoxLayout(orientation="vertical", padding=16, spacing=10)
-    box.add_widget(Label(
-        text="[b]Welcome to RxBank: Pharma Quiz[/b]\nSet your Leaderboard profile:",
-        markup=True, halign="center", size_hint_y=None, height=48
-    ))
-    u_in = TextInput(
-        text=prof["username"],
-        hint_text="Username (e.g. rahul_rx)",
-        multiline=False, size_hint_y=None, height=44
-    )
-    d_in = TextInput(
-        text=prof["display_name"],
-        hint_text="Display Name (e.g. Rahul Sharma)",
-        multiline=False, size_hint_y=None, height=44
-    )
-    err_lbl = Label(text="", color=(0.9, 0.25, 0.25, 1), font_size=13, size_hint_y=None, height=24)
-    save_btn = ModernButton(text="Save & Continue", size_hint_y=None, height=48, bg_color=(0.1, 0.58, 0.35, 1))
+def _api_post_json(endpoint, payload, timeout=8):
+    import json as _json
+    import urllib.error as _uerr
+    import urllib.request as _ureq
 
-    for w in (u_in, d_in, err_lbl, save_btn):
-        box.add_widget(w)
+    url = f"{API_BASE_URL}{endpoint}"
+    body = _json.dumps(payload).encode("utf-8")
+    req = _ureq.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with _ureq.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, _json.loads(raw)
+    except _uerr.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+            return e.code, _json.loads(raw)
+        except Exception:
+            return e.code, {"ok": False, "error": f"http_{e.code}"}
+    except Exception:
+        return 0, {"ok": False, "error": "network_error"}
+
+
+def _open_restore_popup(mode, parent_pop, on_saved=None):
+    import threading as _threading
+    from kivy.clock import Clock as _Clock
+
+    sync_theme()
+    is_uname = (mode == "username")
+
+    card = ui_kit.ElevatedCard(
+        orientation="vertical",
+        padding=dp(18),
+        spacing=dp(12),
+        radius=dp(18),
+    )
+
+    hdr = Label(
+        text="Restore by Username" if is_uname else "Restore by Device ID",
+        font_name=ui_kit.FONT_BOLD,
+        font_size=ui_kit.METRICS["font_h2"],
+        color=ui_kit.COLORS["text"],
+        halign="left",
+        valign="middle",
+        size_hint_y=None,
+        height=dp(28),
+    )
+    hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+    sub = Label(
+        text="Enter your permanent rx_ handle" if is_uname else "Enter your saved Device ID",
+        font_name=ui_kit.FONT_REGULAR,
+        font_size=ui_kit.METRICS["font_tiny"],
+        color=ui_kit.COLORS["subtext"],
+        halign="left",
+        valign="middle",
+        size_hint_y=None,
+        height=dp(20),
+    )
+    sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+    r_in = TextInput(
+        hint_text="e.g. rx_rahul" if is_uname else "e.g. PEA-1A2B3C4D5E",
+        multiline=False,
+        font_name=ui_kit.FONT_REGULAR,
+        font_size=ui_kit.METRICS["font_sub"],
+        background_normal="",
+        background_active="",
+        background_color=ui_kit.COLORS["bg"],
+        foreground_color=ui_kit.COLORS["text"],
+        hint_text_color=ui_kit.COLORS["subtext"],
+        cursor_color=ui_kit.COLORS["blue"],
+        padding=[dp(12), dp(11), dp(12), dp(10)],
+        size_hint_y=None,
+        height=dp(44),
+    )
+
+    r_err = Label(
+        text="",
+        font_name=ui_kit.FONT_REGULAR,
+        font_size=ui_kit.METRICS["font_tiny"],
+        color=ui_kit.COLORS["danger"],
+        halign="left",
+        valign="middle",
+        size_hint_y=None,
+        height=dp(22),
+    )
+    r_err.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+    btn_row = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(44))
+    cancel_btn = _ChipBtn(
+        bg_rgba=ui_kit.COLORS["bg"],
+        fg_rgba=ui_kit.COLORS["text"],
+        text="Cancel",
+        size_hint_x=0.38,
+        font_size=ui_kit.METRICS["font_sub"],
+        radius=dp(14),
+    )
+    r_btn = ui_kit.PillButton(
+        text="Restore Profile",
+        size_hint_x=0.62,
+        height=dp(44),
+    )
+    btn_row.add_widget(cancel_btn)
+    btn_row.add_widget(r_btn)
+
+    for w in (hdr, sub, r_in, r_err, btn_row):
+        card.add_widget(w)
+
+    rpop = Popup(
+        title="",
+        separator_height=0,
+        background="",
+        background_color=(0, 0, 0, 0),
+        content=card,
+        size_hint=(0.88, None),
+        height=dp(260),
+        auto_dismiss=True,
+    )
+    cancel_btn.bind(on_release=lambda *_: rpop.dismiss())
+
+    def _do_restore(instance):
+        val = r_in.text.strip()
+        if not val:
+            r_err.text = "Please enter a value to restore."
+            return
+        payload = {"mode": mode, "username": val} if is_uname else {"mode": mode, "device_id": val}
+        r_btn.disabled = True
+        r_err.color = ui_kit.COLORS["blue"]
+        r_err.text = "Checking server..."
+
+        def _worker():
+            code, res = _api_post_json("/api/restore", payload)
+
+            def _done(dt):
+                r_btn.disabled = False
+                if code == 200 and res.get("ok"):
+                    save_user_profile(
+                        res["username"],
+                        res["display_name"],
+                        device_id=res.get("device_id"),
+                        is_premium=res.get("is_premium", 0),
+                        premium_expiry=res.get("premium_expiry", ""),
+                        profile_synced=1,
+                    )
+                    rpop.dismiss()
+                    parent_pop.dismiss()
+                    if on_saved:
+                        on_saved(res["username"], res["display_name"])
+                elif code == 404:
+                    r_err.color = ui_kit.COLORS["danger"]
+                    r_err.text = "No matching account found."
+                elif code == 400:
+                    r_err.color = ui_kit.COLORS["danger"]
+                    r_err.text = "Invalid format. Check and try again."
+                else:
+                    r_err.color = ui_kit.COLORS["danger"]
+                    r_err.text = "Offline or server unreachable. Try again."
+
+            _Clock.schedule_once(_done, 0)
+
+        _threading.Thread(target=_worker, daemon=True).start()
+
+    r_btn.bind(on_release=_do_restore)
+    rpop.open()
+
+
+def open_profile_popup(on_saved=None):
+    import threading as _threading
+    from kivy.clock import Clock as _Clock
+
+    sync_theme()
+    prof = get_user_profile()
+    is_registered = bool(prof.get("username"))
+
+    card = ui_kit.ElevatedCard(
+        orientation="vertical",
+        padding=dp(18),
+        spacing=dp(10),
+        radius=dp(18),
+    )
+
+    if is_registered:
+        tier = "PRO" if prof.get("is_premium") else "FREE"
+        hdr = Label(
+            text=f"Student Profile ({tier})",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(28),
+        )
+        hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        info = Label(
+            text=f"Username: {prof['username']} (Permanent)\nDevice ID: {prof['device_id']}",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(38),
+        )
+        info.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(hdr)
+        card.add_widget(info)
+        u_in = None
+    else:
+        hdr = Label(
+            text="Welcome to RxBank",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(28),
+        )
+        hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        sub = Label(
+            text="Choose your permanent rx_ username:",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
+        )
+        sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(hdr)
+        card.add_widget(sub)
+
+        u_row = BoxLayout(orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(44))
+        prefix_lbl = Label(
+            text="rx_",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["blue"],
+            size_hint_x=None,
+            width=dp(38),
+        )
+        u_in = TextInput(
+            hint_text="handle (3-16 chars, e.g. rahul_99)",
+            multiline=False,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            background_normal="",
+            background_active="",
+            background_color=ui_kit.COLORS["bg"],
+            foreground_color=ui_kit.COLORS["text"],
+            hint_text_color=ui_kit.COLORS["subtext"],
+            cursor_color=ui_kit.COLORS["blue"],
+            padding=[dp(12), dp(11), dp(12), dp(10)],
+            size_hint_y=None,
+            height=dp(44),
+        )
+        u_row.add_widget(prefix_lbl)
+        u_row.add_widget(u_in)
+        card.add_widget(u_row)
+
+    d_in = TextInput(
+        text=prof.get("display_name", ""),
+        hint_text="Display Name (editable anytime)",
+        multiline=False,
+        font_name=ui_kit.FONT_REGULAR,
+        font_size=ui_kit.METRICS["font_sub"],
+        background_normal="",
+        background_active="",
+        background_color=ui_kit.COLORS["bg"],
+        foreground_color=ui_kit.COLORS["text"],
+        hint_text_color=ui_kit.COLORS["subtext"],
+        cursor_color=ui_kit.COLORS["blue"],
+        padding=[dp(12), dp(11), dp(12), dp(10)],
+        size_hint_y=None,
+        height=dp(44),
+    )
+    err_lbl = Label(
+        text="",
+        font_name=ui_kit.FONT_REGULAR,
+        font_size=ui_kit.METRICS["font_tiny"],
+        color=ui_kit.COLORS["danger"],
+        halign="left",
+        valign="middle",
+        size_hint_y=None,
+        height=dp(22),
+    )
+    err_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+    save_btn = ui_kit.PillButton(
+        text="Update Display Name" if is_registered else "Save & Continue",
+        size_hint_y=None,
+        height=dp(46),
+    )
+
+    for w in (d_in, err_lbl, save_btn):
+        card.add_widget(w)
 
     pop = Popup(
-        title="Student Profile",
-        content=box,
-        size_hint=(0.86, 0.52),
-        auto_dismiss=bool(prof["username"]),
+        title="",
+        separator_height=0,
+        background="",
+        background_color=(0, 0, 0, 0),
+        content=card,
+        size_hint=(0.90, None),
+        height=dp(356) if not is_registered else dp(286),
+        auto_dismiss=is_registered,
     )
 
+    if not is_registered:
+        restore_row = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(40))
+        btn_ru = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["blue_soft"],
+            fg_rgba=ui_kit.COLORS["blue_dark"],
+            text="Restore: Username",
+            font_size=ui_kit.METRICS["font_tiny"],
+            radius=dp(12),
+        )
+        btn_rd = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Restore: Device ID",
+            font_size=ui_kit.METRICS["font_tiny"],
+            radius=dp(12),
+        )
+        btn_ru.bind(on_release=lambda _: _open_restore_popup("username", pop, on_saved=on_saved))
+        btn_rd.bind(on_release=lambda _: _open_restore_popup("device_id", pop, on_saved=on_saved))
+        restore_row.add_widget(btn_ru)
+        restore_row.add_widget(btn_rd)
+        card.add_widget(restore_row)
+
     def _submit(instance):
-        uname = re.sub(r"[^a-z0-9_]", "", u_in.text.strip().lower())
         dname = d_in.text.strip()
-        if len(uname) < 3:
-            err_lbl.text = "Username needs at least 3 letters/numbers."
+        if len(dname) < 2 or len(dname) > 30:
+            err_lbl.color = ui_kit.COLORS["danger"]
+            err_lbl.text = "Display Name must be 2-30 characters."
             return
-        if len(dname) < 2:
-            err_lbl.text = "Enter your Display Name."
-            return
-        save_user_profile(uname, dname)
-        pop.dismiss()
-        if on_saved:
-            on_saved(uname, dname)
+        if is_registered:
+            uname = prof["username"]
+        else:
+            uname = normalize_rx_username(u_in.text)
+            if not uname:
+                err_lbl.color = ui_kit.COLORS["danger"]
+                err_lbl.text = "Username needs 3-16 letters, numbers, or _."
+                return
 
-    save_btn.bind(on_press=_submit)
+        save_btn.disabled = True
+        err_lbl.color = ui_kit.COLORS["blue"]
+        err_lbl.text = "Saving profile..."
+
+        def _worker():
+            payload = {
+                "device_id": prof["device_id"],
+                "username": uname,
+                "display_name": dname,
+                "app_version": APP_VERSION,
+            }
+            code, res = _api_post_json("/api/register", payload)
+
+            def _done(dt):
+                save_btn.disabled = False
+                if code == 409 or res.get("error") == "username_taken":
+                    err_lbl.color = ui_kit.COLORS["danger"]
+                    err_lbl.text = "Username already taken! Try another rx_ handle."
+                    return
+                if code in (200, 201) and res.get("ok"):
+                    save_user_profile(
+                        res.get("username", uname),
+                        res.get("display_name", dname),
+                        is_premium=res.get("is_premium", 0),
+                        premium_expiry=res.get("premium_expiry", ""),
+                        profile_synced=1,
+                    )
+                    pop.dismiss()
+                    if on_saved:
+                        on_saved(res.get("username", uname), res.get("display_name", dname))
+                    return
+                # Offline fallback: save locally and sync later
+                save_user_profile(uname, dname, profile_synced=0)
+                pop.dismiss()
+                if on_saved:
+                    on_saved(uname, dname)
+
+            _Clock.schedule_once(_done, 0)
+
+        _threading.Thread(target=_worker, daemon=True).start()
+
+    save_btn.bind(on_release=_submit)
     pop.open()
-
 
 def get_exam_conn():
     global EXAM_DB_PATH
@@ -177,26 +611,18 @@ def get_exam_conn():
 
 
 def sync_theme():
-    conn = get_exam_conn()
-    if not conn:
-        Window.clearcolor = THEME["bg"]
-        return
+    is_dark = get_app_setting("dark_mode", "0") == "1"
+    THEME["dark"] = is_dark
+    THEME["bg"] = ui_kit.DARK_COLORS["bg"] if is_dark else ui_kit.LIGHT_COLORS["bg"]
+    THEME["text"] = ui_kit.DARK_COLORS["text"] if is_dark else ui_kit.LIGHT_COLORS["text"]
+    THEME["subtext"] = ui_kit.DARK_COLORS["subtext"] if is_dark else ui_kit.LIGHT_COLORS["subtext"]
+    THEME["glass"] = 0.14 if is_dark else 1.0
     try:
-        row = conn.execute("SELECT r, g, b, opacity, is_dark FROM App_Theme WHERE id=1").fetchone()
-        if row:
-            is_dark = bool(row["is_dark"])
-            THEME["bg"] = (float(row["r"]), float(row["g"]), float(row["b"]), 1)
-            THEME["op"] = float(row["opacity"])
-            THEME["dark"] = is_dark
-            THEME["text"] = (1, 1, 1, 1) if is_dark else (0.1, 0.1, 0.1, 1)
-            THEME["subtext"] = (0.78, 0.78, 0.82, 1) if is_dark else (0.35, 0.35, 0.4, 1)
-            THEME["glass"] = 0.14 if is_dark else 1.0
-            Window.clearcolor = THEME["bg"]
+        app = App.get_running_app()
+        root_w = app.root if app else None
     except Exception:
-        Window.clearcolor = THEME["bg"]
-    finally:
-        conn.close()
-
+        root_w = None
+    ui_kit.apply_theme(is_dark, root_w)
 
 def _ensure_stats_schema(conn):
     c = conn.cursor()
@@ -382,18 +808,66 @@ def _item_is_premium(table_name, row_id):
 
 
 def show_premium_item_popup(title_label):
-    box = BoxLayout(orientation="vertical", padding=16, spacing=12)
-    msg = (
-        f"[b]Premium Content[/b]\n"
-        f"'{title_label}' is marked as a premium item."
+    sync_theme()
+    card = ui_kit.ElevatedCard(
+        orientation="vertical",
+        padding=dp(18),
+        spacing=dp(10),
+        radius=dp(18),
     )
-    box.add_widget(WrapLabel(text=msg, markup=True, halign="center", size_hint_y=None))
-    close_btn = ModernButton(text="OK", size_hint_y=None, height=44, bg_color=(0.18, 0.45, 0.66, 1))
-    box.add_widget(close_btn)
-    pop = Popup(title="PRO Access", content=box, size_hint=(0.86, 0.4))
-    close_btn.bind(on_press=pop.dismiss)
-    pop.open()
+    badge = ui_kit.IconBadge(
+        icon=ui_kit.ICONS.get("lock", "PRO"),
+        bg_color=ui_kit.COLORS["blue_soft"],
+        icon_color=ui_kit.COLORS["blue_dark"],
+        size=(dp(44), dp(44)),
+        pos_hint={"center_x": 0.5},
+    )
+    hdr = Label(
+        text="PRO Access Required",
+        font_name=ui_kit.FONT_BOLD,
+        font_size=ui_kit.METRICS["font_h2"],
+        color=ui_kit.COLORS["text"],
+        halign="center",
+        valign="middle",
+        size_hint_y=None,
+        height=dp(28),
+    )
+    hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
 
+    body = Label(
+        text=f"'{title_label}' is marked as a premium item.",
+        font_name=ui_kit.FONT_REGULAR,
+        font_size=ui_kit.METRICS["font_sub"],
+        color=ui_kit.COLORS["subtext"],
+        halign="center",
+        valign="top",
+        size_hint_y=None,
+    )
+    body.bind(
+        width=lambda w, val: setattr(w, "text_size", (val, None)),
+        texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(36))),
+    )
+
+    close_btn = ui_kit.PillButton(
+        text="OK",
+        size_hint_y=None,
+        height=dp(44),
+    )
+    for w in (badge, hdr, body, close_btn):
+        card.add_widget(w)
+
+    pop = Popup(
+        title="",
+        separator_height=0,
+        background="",
+        background_color=(0, 0, 0, 0),
+        content=card,
+        size_hint=(0.86, None),
+        height=dp(236),
+        auto_dismiss=True,
+    )
+    close_btn.bind(on_release=pop.dismiss)
+    pop.open()
 
 def is_note_unlocked(note_key):
     if not NOTES_PREMIUM_ENABLED:
@@ -551,161 +1025,479 @@ def make_header(title, on_back):
 
 
 # --- SCREEN 1: HOME ---
+class _ClickableBadge(ButtonBehavior, ui_kit.IconBadge):
+    pass
+
+
+class _ClickableCard(ButtonBehavior, ui_kit.ElevatedCard):
+    pass
+
+
 class HomeScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        wrap = BoxLayout(padding=14)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
+        self.daily_meta = None
+        self.all_subjects = []
+        self.search_query = ""
+        self._build_ui()
 
-        sub_col = THEME.get("subtext", (0.32, 0.44, 0.48, 1))
-        self.title_lbl = Label(
-            text="[b]RxBank: Pharma Quiz[/b]",
-            markup=True, font_size=24, color=THEME["text"], size_hint_y=None, height=36
+    def _build_ui(self):
+        root = BoxLayout(orientation="vertical")
+
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.content = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(14), ui_kit.METRICS["pad_screen"], dp(18)],
+            spacing=ui_kit.METRICS["gap_md"],
+            size_hint_y=None,
         )
-        self.profile_sub_lbl = Label(
-            text="Student Profile",
-            font_size=13, color=sub_col, size_hint_y=None, height=20
+        self.content.bind(minimum_height=self.content.setter("height"))
+
+        # 1. HEADER (Greeting + Sync Arrows + Profile Shortcut)
+        header = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(10))
+        title_box = BoxLayout(orientation="vertical", spacing=dp(2))
+        self.greeting_lbl = Label(
+            text="Hello, Student",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h1"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
         )
-        self.card.add_widget(self.title_lbl)
-        self.card.add_widget(self.profile_sub_lbl)
+        self.greeting_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
 
-        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
-        menu_box = BoxLayout(orientation="vertical", spacing=8, size_hint_y=None)
-        menu_box.bind(minimum_height=menu_box.setter("height"))
-
-        # Today's Quiz (Medical Teal)
-        self.daily_btn = ModernButton(
-            text="Today's Quiz: Loading...",
-            size_hint_y=None, height=50, bg_color=(0.11, 0.49, 0.52, 1)
+        self.sub_greeting_lbl = Label(
+            text="Ready to ace your next quiz?",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
         )
-        self.daily_btn.bind(on_press=self.open_daily_quiz)
-        menu_box.add_widget(self.daily_btn)
+        self.sub_greeting_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        title_box.add_widget(self.greeting_lbl)
+        title_box.add_widget(self.sub_greeting_lbl)
 
-        # Subject List (Clinical Blue)
-        self.subjects_btn = ModernButton(
-            text="Subject List",
-            size_hint_y=None, height=48, bg_color=(0.18, 0.45, 0.66, 1)
+        sync_btn = _ClickableBadge(
+            icon="sync",
+            bg_color=ui_kit.COLORS["card"],
+            icon_color=ui_kit.COLORS["hero_bg"],
+            badge_size=dp(42),
         )
-        self.subjects_btn.bind(on_press=lambda x: goto(self.manager, "subjects", "left"))
-        menu_box.add_widget(self.subjects_btn)
+        sync_btn.bind(on_release=self.sync_db)
 
-        self.test_yourself_btn = ModernButton(
-            text="Test Yourself (All Subjects)",
-            size_hint_y=None, height=48, bg_color=(0.36, 0.28, 0.64, 1)
+        prof_btn = _ClickableBadge(
+            icon="profile",
+            bg_color=ui_kit.COLORS["lime_soft"],
+            icon_color=ui_kit.COLORS["lime_dark"],
+            badge_size=dp(42),
         )
-        self.test_yourself_btn.bind(on_press=lambda x: goto(self.manager, "test_yourself", "left"))
-        menu_box.add_widget(self.test_yourself_btn)
+        prof_btn.bind(on_release=lambda *_: goto(self.manager, "performance", "left"))
 
-        # My Performance (Soft Sage / Mint)
-        self.perf_btn = ModernButton(
-            text="My Performance",
-            size_hint_y=None, height=46, bg_color=(0.20, 0.54, 0.45, 1)
-        )
-        self.perf_btn.bind(on_press=lambda x: goto(self.manager, "performance", "left"))
-        menu_box.add_widget(self.perf_btn)
+        header.add_widget(title_box)
+        header.add_widget(sync_btn)
+        header.add_widget(prof_btn)
+        self.content.add_widget(header)
 
-        # My Mistakes (Soft Coral / Rose)
-        self.mistakes_btn = ModernButton(
-            text="My Mistakes (0)",
-            size_hint_y=None, height=46, bg_color=(0.68, 0.31, 0.33, 1)
-        )
-        self.mistakes_btn.bind(on_press=lambda x: goto(self.manager, "mistakes", "left"))
-        menu_box.add_widget(self.mistakes_btn)
-
-        # Saved Notes (Aqua Teal)
-        self.notes_btn = ModernButton(
-            text="Saved Notes",
-            size_hint_y=None, height=46, bg_color=(0.15, 0.52, 0.56, 1)
-        )
-        self.notes_btn.bind(on_press=lambda x: goto(self.manager, "saved_notes", "left"))
-        menu_box.add_widget(self.notes_btn)
-
-        # Leaderboard (Calm Cerulean Slate)
-        self.board_btn = ModernButton(
-            text="Leaderboard",
-            size_hint_y=None, height=46, bg_color=(0.25, 0.44, 0.60, 1)
-        )
-        self.board_btn.bind(on_press=lambda x: goto(self.manager, "leaderboard", "left"))
-        menu_box.add_widget(self.board_btn)
-
-        # Sync Quizzes (Fresh Medical Blue)
-        self.sync_btn = ModernButton(
-            text="Sync Quizzes",
-            size_hint_y=None, height=46, bg_color=(0.22, 0.49, 0.68, 1)
-        )
-        self.sync_btn.bind(on_press=self.sync_db)
-        menu_box.add_widget(self.sync_btn)
-
-        # User Profile (Soft Seafoam Slate)
-        self.profile_btn = ModernButton(
-            text="User Profile",
-            size_hint_y=None, height=46, bg_color=(0.28, 0.48, 0.52, 1)
-        )
-        self.profile_btn.bind(on_press=self.open_profile)
-        menu_box.add_widget(self.profile_btn)
-
-        # About Developer (Cool Mist Slate)
-        self.about_btn = ModernButton(
-            text="About Developer",
-            size_hint_y=None, height=46, bg_color=(0.36, 0.45, 0.52, 1)
-        )
-        self.about_btn.bind(on_press=lambda x: goto(self.manager, "about_author", "left"))
-        menu_box.add_widget(self.about_btn)
-
-        scroll.add_widget(menu_box)
-        self.card.add_widget(scroll)
-
+        # Compact Sync Status line (auto-hides when empty)
         self.sync_status = Label(
-            text="", size_hint_y=None, height=22, font_size=13, color=(0.14, 0.52, 0.38, 1)
+            text="",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["blue_dark"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=0,
         )
-        self.card.add_widget(self.sync_status)
+        self.sync_status.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.sync_status.bind(text=lambda w, t: setattr(w, "height", dp(20) if t.strip() else 0))
+        self.content.add_widget(self.sync_status)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        # 2. SEARCH PILL
+        search_card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(48),
+            padding=[dp(14), dp(4), dp(14), dp(4)],
+            spacing=dp(8),
+            radius=dp(24),
+        )
+        search_icon = Label(
+            text=ui_kit.ICONS["search"],
+            font_name=ui_kit.FONT_ICON,
+            font_size=sp(20),
+            color=ui_kit.COLORS["muted"],
+            size_hint_x=None,
+            width=dp(24),
+            halign="center",
+            valign="middle",
+        )
+        self.search_input = TextInput(
+            hint_text="Search subjects...",
+            multiline=False,
+            background_normal="",
+            background_active="",
+            background_color=(0, 0, 0, 0),
+            foreground_color=ui_kit.COLORS["text"],
+            hint_text_color=ui_kit.COLORS["muted"],
+            cursor_color=ui_kit.COLORS["hero_bg"],
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_body"],
+            padding=[0, dp(10), 0, 0],
+        )
+        self.search_input.bind(text=self._on_search_text)
+        search_card.add_widget(search_icon)
+        search_card.add_widget(self.search_input)
+        self.content.add_widget(search_card)
+
+        # 3. NAVY HERO CARD ("Continue Where You Left")
+        hero = ui_kit.HeroCard(size_hint_y=None, height=dp(174))
+        hero_top = Label(
+            text=ui_kit.ICONS["bookmark"],
+            font_name=ui_kit.FONT_ICON,
+            font_size=sp(22),
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(24),
+        )
+        hero_top.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.hero_title = Label(
+            text="Continue Where You Left",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["white"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
+        )
+        self.hero_title.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.hero_sub = Label(
+            text="Jump into a quick practice session",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
+            shorten=True,
+            shorten_from="right",
+        )
+        self.hero_sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.hero_bar = ui_kit.ThinProgressBar(
+            value=25,
+            track_color=ui_kit.COLORS["hero_track"],
+            fill_color=ui_kit.COLORS["lime"],
+        )
+
+        hero_bottom = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        self.hero_pct_lbl = Label(
+            text="Ready to practice",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="middle",
+        )
+        self.hero_pct_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.hero_btn = ui_kit.PillButton(
+            text="Resume Quiz",
+            size_hint_x=None,
+            width=dp(144),
+            height=dp(40),
+        )
+        self.hero_btn.bind(on_release=self._on_hero_action)
+        hero_bottom.add_widget(self.hero_pct_lbl)
+        hero_bottom.add_widget(self.hero_btn)
+
+        hero.add_widget(hero_top)
+        hero.add_widget(self.hero_title)
+        hero.add_widget(self.hero_sub)
+        hero.add_widget(self.hero_bar)
+        hero.add_widget(hero_bottom)
+        self.content.add_widget(hero)
+
+        # 4. DAILY QUIZ STRIP
+        daily_card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(72),
+            padding=[dp(14), dp(10), dp(14), dp(10)],
+            spacing=dp(12),
+        )
+        daily_card.add_widget(
+            ui_kit.IconBadge(
+                icon="flame",
+                bg_color=ui_kit.COLORS["warning_soft"],
+                icon_color=ui_kit.COLORS["warning"],
+                badge_size=dp(44),
+            )
+        )
+        daily_txt = BoxLayout(orientation="vertical", spacing=dp(2))
+        d_head = Label(
+            text="Today's Daily Quiz",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+        )
+        d_head.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.daily_topic_lbl = Label(
+            text="Loading daily topic...",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.daily_topic_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        daily_txt.add_widget(d_head)
+        daily_txt.add_widget(self.daily_topic_lbl)
+
+        self.daily_btn = ui_kit.PillButton(
+            text="Play",
+            bg_color=ui_kit.COLORS["hero_bg"],
+            pressed_color=ui_kit.COLORS["hero_bg_light"],
+            text_color=ui_kit.COLORS["white"],
+            size_hint_x=None,
+            width=dp(84),
+            height=dp(38),
+        )
+        self.daily_btn.bind(on_release=self.open_daily_quiz)
+
+        daily_card.add_widget(daily_txt)
+        daily_card.add_widget(self.daily_btn)
+        self.content.add_widget(daily_card)
+
+        # 5. SUBJECTS HEADER + "View All ->" LINK
+        sec_row = BoxLayout(size_hint_y=None, height=dp(30))
+        sec_lbl = Label(
+            text="Top Subjects",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+        )
+        sec_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        view_all_btn = Button(
+            text="View All >",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["blue_dark"],
+            background_normal="",
+            background_color=(0, 0, 0, 0),
+            size_hint_x=None,
+            width=dp(90),
+            halign="right",
+            valign="middle",
+        )
+        view_all_btn.bind(size=lambda w, s: setattr(w, "text_size", s))
+        view_all_btn.bind(on_release=lambda *_: goto(self.manager, "subjects", "left"))
+
+        sec_row.add_widget(sec_lbl)
+        sec_row.add_widget(view_all_btn)
+        self.content.add_widget(sec_row)
+
+        # 6. 4-ICON SUBJECT GRID (2x2)
+        self.subject_grid = GridLayout(
+            cols=2,
+            spacing=ui_kit.METRICS["gap_md"],
+            size_hint_y=None,
+        )
+        self.subject_grid.bind(minimum_height=self.subject_grid.setter("height"))
+        self.content.add_widget(self.subject_grid)
+
+        scroll.add_widget(self.content)
+        root.add_widget(scroll)
+        self.add_widget(root)
+
+    def on_pre_enter(self, *args):
+        # 1. Greeting from user profile
+        try:
+            prof = get_user_profile()
+            name = (prof.get("display_name") or prof.get("username") or "Student").strip()
+            first = name.split()[0] if name else "Student"
+            self.greeting_lbl.text = f"Hello, {first}"
+        except Exception:
+            self.greeting_lbl.text = "Hello, Student"
+
+        # 2. Load subjects & daily quiz from EXAM_DB_PATH
+        self.all_subjects = []
         self.daily_meta = None
+        if os.path.exists(EXAM_DB_PATH):
+            conn = sqlite3.connect(EXAM_DB_PATH)
+            conn.row_factory = sqlite3.Row
+            try:
+                cat_cols = {c[1] for c in conn.execute("PRAGMA table_info(Categories)").fetchall()}
+                if "show_on_home" in cat_cols:
+                    rows = conn.execute("SELECT id, name, COALESCE(show_on_home, 0) AS show_on_home FROM Categories ORDER BY id ASC").fetchall()
+                    self.all_subjects = [(r["id"], r["name"]) for r in rows]
+                    self.home_subjects = [(r["id"], r["name"]) for r in rows if int(r["show_on_home"] or 0) == 1]
+                else:
+                    rows = conn.execute("SELECT id, name FROM Categories ORDER BY id ASC").fetchall()
+                    self.all_subjects = [(r["id"], r["name"]) for r in rows]
+                    self.home_subjects = []
 
-    def on_pre_enter(self):
-        sync_theme()
-        self.card.refresh()
-        self.title_lbl.color = THEME["text"]
-        self.profile_sub_lbl.color = THEME.get("subtext", (0.32, 0.44, 0.48, 1))
-        self.mistakes_btn.text = f"My Mistakes ({get_mistake_count()})"
-        prof = get_user_profile()
-        if prof.get("display_name") or prof.get("username"):
-            disp = prof.get("display_name") or prof.get("username")
-            uname = f" (@{prof['username']})" if prof.get("username") else ""
-            self.profile_sub_lbl.text = f"{disp}{uname}"
+                drow = conn.execute(
+                    "SELECT ss.id AS ssid, ss.name AS topic, c.name AS subject "
+                    "FROM SubSubcategories ss "
+                    "JOIN Subcategories s ON ss.subcat_id = s.id "
+                    "JOIN Categories c ON s.cat_id = c.id "
+                    "WHERE ss.is_daily = 1 LIMIT 1"
+                ).fetchone()
+                if drow:
+                    self.daily_meta = dict(drow)
+                    self.daily_topic_lbl.text = f"{drow['subject']} • {drow['topic']}"
+                    self.daily_btn.disabled = False
+                else:
+                    self.daily_topic_lbl.text = "No daily quiz set yet"
+                    self.daily_btn.disabled = True
+            except Exception:
+                pass
+            finally:
+                conn.close()
+
+        # 3. Update Hero Card from exact last played regular quiz (excluding Daily Quiz)
+        self.last_quiz_meta = None
+        try:
+            raw_last = get_app_setting("last_quiz_json", "")
+            if raw_last:
+                parsed = json.loads(raw_last)
+                if isinstance(parsed, dict) and parsed.get("ssid"):
+                    self.last_quiz_meta = parsed
+        except Exception:
+            self.last_quiz_meta = None
+
+        if self.last_quiz_meta:
+            self.hero_sub.text = f"{self.last_quiz_meta.get('subject', 'Pharmacy')} • {self.last_quiz_meta.get('topic', 'Quiz')}"
+            self.hero_pct_lbl.text = "Last played quiz"
+            self.hero_bar.value = 65
+            self.hero_btn.text = "Resume Quiz"
+        elif self.all_subjects:
+            self.hero_sub.text = f"Start practicing {self.all_subjects[0][1]} MCQs"
+            self.hero_pct_lbl.text = f"{len(self.all_subjects)} subjects available"
+            self.hero_bar.value = 25
+            self.hero_btn.text = "Start Quiz"
         else:
-            self.profile_sub_lbl.text = "Set your profile in User Profile"
-        self.load_home_data()
+            self.hero_sub.text = "Tap Sync above to download quizzes"
+            self.hero_pct_lbl.text = "Offline bank empty"
+            self.hero_bar.value = 0
 
-    def open_profile(self, instance):
-        open_profile_popup(on_saved=lambda u, d: self.on_pre_enter())
+        self._render_subject_grid()
 
-    def load_home_data(self):
-        self.daily_meta = None
-        conn = get_exam_conn()
-        if not conn:
-            self.daily_btn.text = "Today's Quiz: Sync Required"
-            if not self.sync_status.text:
-                self.sync_status.text = "Database not found yet. Tap 'Sync Quizzes'."
+    def _on_search_text(self, instance, value):
+        self.search_query = (value or "").strip().lower()
+        self._render_subject_grid()
+
+    def _render_subject_grid(self):
+        self.subject_grid.clear_widgets()
+        if self.search_query:
+            items = [s for s in self.all_subjects if self.search_query in s[1].lower()][:4]
+        else:
+            pinned = list(getattr(self, "home_subjects", []) or [])
+            pinned_ids = {s[0] for s in pinned}
+            if len(pinned) < 4:
+                for s in self.all_subjects:
+                    if s[0] not in pinned_ids:
+                        pinned.append(s)
+                        if len(pinned) == 4:
+                            break
+            items = pinned[:4]
+
+        if not items:
+            empty_lbl = Label(
+                text="No matching subjects found." if self.search_query else "No subjects loaded yet.",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_sub"],
+                color=ui_kit.COLORS["subtext"],
+                size_hint_y=None,
+                height=dp(48),
+            )
+            self.subject_grid.add_widget(empty_lbl)
             return
 
-        try:
-            drow = conn.execute(
-                "SELECT ss.id AS ssid, ss.name AS topic, c.name AS subject "
-                "FROM SubSubcategories ss "
-                "JOIN Subcategories s ON ss.subcat_id = s.id "
-                "JOIN Categories c ON s.cat_id = c.id "
-                "WHERE ss.is_daily = 1 LIMIT 1"
-            ).fetchone()
-            if drow:
-                self.daily_meta = dict(drow)
-                self.daily_btn.text = f"Today's Quiz: {drow['topic']}"
-            else:
-                self.daily_btn.text = "Today's Quiz: None Set"
-        finally:
-            conn.close()
+        styles = [
+            ("pharmacy", ui_kit.COLORS["lime_soft"], ui_kit.COLORS["lime_dark"], ui_kit.COLORS["lime"]),
+            ("school", ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"], ui_kit.COLORS["blue"]),
+            ("leaf", ui_kit.COLORS["success_soft"], ui_kit.COLORS["success"], ui_kit.COLORS["success"]),
+            ("hospital", ui_kit.COLORS["warning_soft"], ui_kit.COLORS["warning"], ui_kit.COLORS["warning"]),
+        ]
+
+        for idx, (cat_id, cat_name) in enumerate(items):
+            ic, bg_c, ic_c, bar_c = styles[idx % len(styles)]
+            card = _ClickableCard(
+                padding=dp(14),
+                spacing=dp(8),
+                size_hint_y=None,
+                height=dp(156),
+            )
+            badge_row = BoxLayout(size_hint_y=None, height=dp(46))
+            badge_row.add_widget(Widget())
+            badge_row.add_widget(ui_kit.IconBadge(icon=ic, bg_color=bg_c, icon_color=ic_c))
+            badge_row.add_widget(Widget())
+
+            t_lbl = Label(
+                text=cat_name,
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="center",
+                valign="middle",
+                shorten=True,
+                shorten_from="right",
+                size_hint_y=None,
+                height=dp(24),
+            )
+            t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+            s_lbl = Label(
+                text="Tap to practice",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
+                halign="center",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(16),
+            )
+
+            card.add_widget(badge_row)
+            card.add_widget(t_lbl)
+            card.add_widget(s_lbl)
+            card.add_widget(ui_kit.ThinProgressBar(value=45 + (idx * 12) % 45, fill_color=bar_c))
+            card.bind(on_release=lambda _w, cid=cat_id, cname=cat_name: self.open_subject(cid, cname))
+            self.subject_grid.add_widget(card)
+
+    def _on_hero_action(self, instance):
+        if getattr(self, "last_quiz_meta", None):
+            quiz_scr = self.manager.get_screen("quiz")
+            quiz_scr.prepare_topic_quiz(
+                ssid=self.last_quiz_meta["ssid"],
+                topic_name=self.last_quiz_meta.get("topic", "Quiz"),
+                subject_name=self.last_quiz_meta.get("subject", "General"),
+                back_screen="home",
+            )
+            goto(self.manager, "quiz", "left")
+        elif self.all_subjects:
+            cid, cname = self.all_subjects[0]
+            self.open_subject(cid, cname)
+        else:
+            goto(self.manager, "subjects", "left")
 
     def open_daily_quiz(self, instance):
         if not self.daily_meta:
@@ -716,6 +1508,7 @@ class HomeScreen(Screen):
             topic_name=self.daily_meta["topic"],
             subject_name=self.daily_meta["subject"],
             back_screen="home",
+            is_daily=True,
         )
         goto(self.manager, "quiz", "left")
 
@@ -732,7 +1525,8 @@ class HomeScreen(Screen):
         try:
             os.makedirs(os.path.dirname(EXAM_DB_PATH), exist_ok=True)
             tmp_path = EXAM_DB_PATH + ".tmp"
-            urllib.request.urlretrieve(GITHUB_DB_URL, tmp_path)
+            with urllib.request.urlopen(GITHUB_DB_URL, timeout=20, context=_get_ssl_context()) as _r, open(tmp_path, 'wb') as _out:
+                _out.write(_r.read())
             os.replace(tmp_path, EXAM_DB_PATH)
             self.sync_status.text = "Synced! Your mistakes & stats are safe."
             self.on_pre_enter()
@@ -741,54 +1535,427 @@ class HomeScreen(Screen):
 
 
 class SubjectsScreen(Screen):
+    """Modern Quiz Hub: Test Yourself, Leaderboard, My Mistakes, Theory Notes & All Subjects."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        wrap = BoxLayout(padding=14)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
+        self.all_cats = []
+        self.search_query = ""
+        self._build_ui()
 
-        top = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        back_btn = ModernButton(text="Back", size_hint_x=None, width=84, bg_color=(0.36, 0.45, 0.52, 1))
-        back_btn.bind(on_press=lambda x: goto(self.manager, "home", "right"))
-        self.hdr = Label(text="[b]Subject List[/b]", markup=True, font_size=21, color=THEME["text"])
-        top.add_widget(back_btn)
-        top.add_widget(self.hdr)
-        self.card.add_widget(top)
+    def _build_ui(self):
+        root = BoxLayout(orientation="vertical")
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.content = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(14), ui_kit.METRICS["pad_screen"], dp(18)],
+            spacing=ui_kit.METRICS["gap_md"],
+            size_hint_y=None,
+        )
+        self.content.bind(minimum_height=self.content.setter("height"))
 
-        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
-        self.sub_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
-        self.sub_box.bind(minimum_height=self.sub_box.setter("height"))
-        scroll.add_widget(self.sub_box)
-        self.card.add_widget(scroll)
+        # 1. HEADER
+        hdr_box = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(52), spacing=dp(2))
+        title_lbl = Label(
+            text="Quiz Hub",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h1"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+        )
+        title_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        sub_lbl = Label(
+            text="Build custom mocks, track ranks, or practice by subject",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+        )
+        sub_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        hdr_box.add_widget(title_lbl)
+        hdr_box.add_widget(sub_lbl)
+        self.content.add_widget(hdr_box)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        # 2. FEATURED MODE: TEST YOURSELF (Custom Mock Builder)
+        mock_card = ui_kit.HeroCard(size_hint_y=None, height=dp(136))
+        m_title = Label(
+            text="Test Yourself",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["white"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
+        )
+        m_title.bind(size=lambda w, s: setattr(w, "text_size", s))
 
-    def on_pre_enter(self):
-        sync_theme()
-        self.card.refresh()
-        self.hdr.color = THEME["text"]
-        self.sub_box.clear_widgets()
+        m_sub = Label(
+            text="Mix subjects, set question count & negative marking",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
+            shorten=True,
+            shorten_from="right",
+        )
+        m_sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        m_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+        m_tag = Label(
+            text="Custom Mock Builder",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="middle",
+        )
+        m_tag.bind(size=lambda w, s: setattr(w, "text_size", s))
+        m_btn = ui_kit.PillButton(
+            text="Build Mock",
+            size_hint_x=None,
+            width=dp(132),
+            height=dp(38),
+        )
+        m_btn.bind(on_release=lambda *_: goto(self.manager, "test_yourself", "left"))
+        m_row.add_widget(m_tag)
+        m_row.add_widget(m_btn)
+
+        mock_card.add_widget(m_title)
+        mock_card.add_widget(m_sub)
+        mock_card.add_widget(m_row)
+        self.content.add_widget(mock_card)
+
+        # 3. QUICK ACTIONS: LEADERBOARD & MY MISTAKES (2-Column)
+        action_row = GridLayout(cols=2, spacing=ui_kit.METRICS["gap_md"], size_hint_y=None, height=dp(116))
+
+        # Leaderboard tile
+        lb_card = _ClickableCard(padding=dp(14), spacing=dp(6), size_hint_y=None, height=dp(116))
+        lb_top = BoxLayout(size_hint_y=None, height=dp(40))
+        lb_top.add_widget(
+            ui_kit.IconBadge(
+                icon="trophy",
+                bg_color=ui_kit.COLORS["warning_soft"],
+                icon_color=ui_kit.COLORS["warning"],
+                badge_size=dp(38),
+            )
+        )
+        lb_top.add_widget(Widget())
+        lb_t = Label(
+            text="Leaderboard",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
+        )
+        lb_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        lb_s = Label(
+            text="Fair Mode ranks",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            height=dp(16),
+        )
+        lb_s.bind(size=lambda w, s: setattr(w, "text_size", s))
+        lb_card.add_widget(lb_top)
+        lb_card.add_widget(lb_t)
+        lb_card.add_widget(lb_s)
+        lb_card.bind(on_release=lambda *_: goto(self.manager, "leaderboard", "left"))
+
+        # My Mistakes tile
+        mk_card = _ClickableCard(padding=dp(14), spacing=dp(6), size_hint_y=None, height=dp(116))
+        mk_top = BoxLayout(size_hint_y=None, height=dp(40))
+        mk_top.add_widget(
+            ui_kit.IconBadge(
+                icon="warning",
+                bg_color=ui_kit.COLORS["danger_soft"],
+                icon_color=ui_kit.COLORS["danger"],
+                badge_size=dp(38),
+            )
+        )
+        mk_top.add_widget(Widget())
+        mk_t = Label(
+            text="My Mistakes",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
+        )
+        mk_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.mistakes_sub_lbl = Label(
+            text="Review wrong MCQs",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            height=dp(16),
+        )
+        self.mistakes_sub_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        mk_card.add_widget(mk_top)
+        mk_card.add_widget(mk_t)
+        mk_card.add_widget(self.mistakes_sub_lbl)
+        mk_card.bind(on_release=lambda *_: goto(self.manager, "mistakes", "left"))
+
+        action_row.add_widget(lb_card)
+        action_row.add_widget(mk_card)
+        self.content.add_widget(action_row)
+
+        # 4. THEORY NOTES STRIP
+        notes_card = _ClickableCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(68),
+            padding=[dp(14), dp(10), dp(14), dp(10)],
+            spacing=dp(12),
+        )
+        notes_card.add_widget(
+            ui_kit.IconBadge(
+                icon="book",
+                bg_color=ui_kit.COLORS["blue_soft"],
+                icon_color=ui_kit.COLORS["blue_dark"],
+                badge_size=dp(42),
+            )
+        )
+        n_txt = BoxLayout(orientation="vertical", spacing=dp(2))
+        n_head = Label(
+            text="Theory Notes",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+        )
+        n_head.bind(size=lambda w, s: setattr(w, "text_size", s))
+        n_sub = Label(
+            text="Detailed subject-wise pharmacy theory",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        n_sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+        n_txt.add_widget(n_head)
+        n_txt.add_widget(n_sub)
+
+        n_arrow = Label(
+            text=">",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["muted"],
+            size_hint_x=None,
+            width=dp(24),
+            halign="right",
+            valign="middle",
+        )
+        notes_card.add_widget(n_txt)
+        notes_card.add_widget(n_arrow)
+        notes_card.bind(on_release=self._open_theory_notes)
+        self.content.add_widget(notes_card)
+
+        # 5. ALL SUBJECTS HEADER + SEARCH PILL
+        sec_row = BoxLayout(size_hint_y=None, height=dp(28))
+        sec_lbl = Label(
+            text="All Subjects",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+        )
+        sec_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.sub_count_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            size_hint_x=None,
+            width=dp(100),
+            halign="right",
+            valign="middle",
+        )
+        self.sub_count_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        sec_row.add_widget(sec_lbl)
+        sec_row.add_widget(self.sub_count_lbl)
+        self.content.add_widget(sec_row)
+
+        search_card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(44),
+            padding=[dp(14), dp(2), dp(14), dp(2)],
+            spacing=dp(8),
+            radius=dp(22),
+        )
+        search_card.add_widget(
+            Label(
+                text=ui_kit.ICONS["search"],
+                font_name=ui_kit.FONT_ICON,
+                font_size=sp(19),
+                color=ui_kit.COLORS["muted"],
+                size_hint_x=None,
+                width=dp(22),
+                halign="center",
+                valign="middle",
+            )
+        )
+        self.search_input = TextInput(
+            hint_text="Search all subjects...",
+            multiline=False,
+            background_normal="",
+            background_active="",
+            background_color=(0, 0, 0, 0),
+            foreground_color=ui_kit.COLORS["text"],
+            hint_text_color=ui_kit.COLORS["muted"],
+            cursor_color=ui_kit.COLORS["hero_bg"],
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_body"],
+            padding=[0, dp(9), 0, 0],
+        )
+        self.search_input.bind(text=self._on_search_text)
+        search_card.add_widget(self.search_input)
+        self.content.add_widget(search_card)
+
+        # 6. ALL SUBJECTS 2-COLUMN GRID
+        self.sub_grid = GridLayout(
+            cols=2,
+            spacing=ui_kit.METRICS["gap_md"],
+            size_hint_y=None,
+        )
+        self.sub_grid.bind(minimum_height=self.sub_grid.setter("height"))
+        self.content.add_widget(self.sub_grid)
+
+        scroll.add_widget(self.content)
+        root.add_widget(scroll)
+        self.add_widget(root)
+
+    def on_pre_enter(self, *args):
+        # Load all subjects from exam_bank.db
+        self.all_cats = []
         conn = get_exam_conn()
-        if not conn:
-            self.sub_box.add_widget(
-                Label(text="No quiz database found. Tap 'Sync Quizzes' on Home.", color=THEME["text"], size_hint_y=None, height=40)
+        if conn:
+            try:
+                rows = conn.execute("SELECT id, name, is_premium FROM Categories ORDER BY id ASC").fetchall()
+                self.all_cats = [(r["id"], r["name"], bool(r["is_premium"])) for r in rows]
+            finally:
+                conn.close()
+
+        self.sub_count_lbl.text = f"{len(self.all_cats)} subjects" if self.all_cats else ""
+
+        # Load live mistakes count from user_data.db (safe fallback)
+        m_count = None
+        if os.path.exists(USER_DB_PATH):
+            try:
+                uconn = sqlite3.connect(USER_DB_PATH)
+                try:
+                    row = uconn.execute("SELECT COUNT(*) FROM Mistakes").fetchone()
+                    m_count = row[0] if row else 0
+                finally:
+                    uconn.close()
+            except Exception:
+                m_count = None
+
+        if m_count is not None:
+            self.mistakes_sub_lbl.text = f"{m_count} to review" if m_count else "All clear!"
+        else:
+            self.mistakes_sub_lbl.text = "Review wrong MCQs"
+
+        self._render_subjects()
+
+    def _on_search_text(self, instance, value):
+        self.search_query = (value or "").strip().lower()
+        self._render_subjects()
+
+    def _render_subjects(self):
+        self.sub_grid.clear_widgets()
+        items = self.all_cats
+        if self.search_query:
+            items = [c for c in items if self.search_query in c[1].lower()]
+
+        if not items:
+            msg = "No matching subjects." if self.search_query else "No quiz database found. Tap Sync on Home."
+            self.sub_grid.add_widget(
+                Label(
+                    text=msg,
+                    font_name=ui_kit.FONT_REGULAR,
+                    font_size=ui_kit.METRICS["font_sub"],
+                    color=ui_kit.COLORS["subtext"],
+                    size_hint_y=None,
+                    height=dp(44),
+                )
             )
             return
-        try:
-            cats = conn.execute("SELECT id, name, is_premium FROM Categories ORDER BY id ASC").fetchall()
-            if not cats:
-                self.sub_box.add_widget(
-                    Label(text="No subjects available yet.", color=THEME["text"], size_hint_y=None, height=40)
-                )
-                return
-            for cat in cats:
-                tag = " [PRO]" if cat["is_premium"] else ""
-                col = (0.25, 0.44, 0.60, 1) if cat["is_premium"] else (0.15, 0.47, 0.56, 1)
-                btn = ModernButton(text=f"{cat['name']}{tag}", size_hint_y=None, height=52, bg_color=col)
-                btn.bind(on_press=lambda x, cid=cat["id"], cname=cat["name"]: self._open_cat(cid, cname))
-                self.sub_box.add_widget(btn)
-        finally:
-            conn.close()
+
+        styles = [
+            ("pharmacy", ui_kit.COLORS["lime_soft"], ui_kit.COLORS["lime_dark"], ui_kit.COLORS["lime"]),
+            ("school", ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"], ui_kit.COLORS["blue"]),
+            ("leaf", ui_kit.COLORS["success_soft"], ui_kit.COLORS["success"], ui_kit.COLORS["success"]),
+            ("hospital", ui_kit.COLORS["warning_soft"], ui_kit.COLORS["warning"], ui_kit.COLORS["warning"]),
+        ]
+
+        for idx, (cat_id, cat_name, is_prem) in enumerate(items):
+            ic, bg_c, ic_c, bar_c = styles[idx % len(styles)]
+            card = _ClickableCard(
+                padding=dp(14),
+                spacing=dp(6),
+                size_hint_y=None,
+                height=dp(142),
+            )
+            badge_row = BoxLayout(size_hint_y=None, height=dp(42))
+            badge_row.add_widget(Widget())
+            badge_row.add_widget(ui_kit.IconBadge(icon=ic, bg_color=bg_c, icon_color=ic_c, badge_size=dp(40)))
+            badge_row.add_widget(Widget())
+
+            tag = " [PRO]" if is_prem else ""
+            t_lbl = Label(
+                text=f"{cat_name}{tag}",
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="center",
+                valign="middle",
+                shorten=True,
+                shorten_from="right",
+                size_hint_y=None,
+                height=dp(24),
+            )
+            t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+            s_lbl = Label(
+                text="Premium pack" if is_prem else "Tap to practice",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["blue_dark"] if is_prem else ui_kit.COLORS["subtext"],
+                halign="center",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(16),
+            )
+
+            card.add_widget(badge_row)
+            card.add_widget(t_lbl)
+            card.add_widget(s_lbl)
+            card.add_widget(ui_kit.ThinProgressBar(value=40 + (idx * 13) % 50, fill_color=bar_c))
+            card.bind(on_release=lambda _w, cid=cat_id, cname=cat_name: self._open_cat(cid, cname))
+            self.sub_grid.add_widget(card)
 
     def _open_cat(self, cat_id, cat_name):
         if _item_is_premium("Categories", cat_id):
@@ -798,249 +1965,669 @@ class SubjectsScreen(Screen):
         brow.load_chapters(cat_id, cat_name)
         goto(self.manager, "browser", "left")
 
+    def _open_theory_notes(self, instance):
+        self.manager.get_screen("theory_notes").back_screen = self.name
+        goto(self.manager, "theory_notes", "left")
+
 
 class SavedNotesScreen(Screen):
+    """Modern ui_kit Offline Saved MCQ Notes Vault (Light & Dark Mode ready)."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        wrap = BoxLayout(padding=14)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
 
-        top = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        back_btn = ModernButton(text="Back", size_hint_x=None, width=84, bg_color=(0.36, 0.45, 0.52, 1))
-        back_btn.bind(on_press=lambda x: goto(self.manager, "home", "right"))
-        self.hdr = Label(text="[b]Saved Notes Vault[/b]", markup=True, font_size=21, color=THEME["text"])
-        top.add_widget(back_btn)
-        top.add_widget(self.hdr)
-        self.card.add_widget(top)
+        # Top Bar
+        top = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.hdr = Label(
+            text="Saved Notes Vault",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
 
         self.sub_lbl = Label(
-            text="In-app offline MCQ study sheets (Protected View)",
-            font_size=13, color=THEME.get("subtext", (0.35, 0.42, 0.48, 1)), size_hint_y=None, height=22
+            text="Offline MCQ study sheets  •  Protected View",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
         )
-        self.card.add_widget(self.sub_lbl)
+        self.sub_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
 
-        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
-        self.notes_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        title_col.add_widget(self.hdr)
+        title_col.add_widget(self.sub_lbl)
+        top.add_widget(back_btn)
+        top.add_widget(title_col)
+        root.add_widget(top)
+
+        # Scrollable Notes List
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, bar_width=dp(3))
+        self.notes_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(14)],
+        )
         self.notes_box.bind(minimum_height=self.notes_box.setter("height"))
         scroll.add_widget(self.notes_box)
-        self.card.add_widget(scroll)
+        root.add_widget(scroll)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.hdr.color = THEME["text"]
-        self.sub_lbl.color = THEME.get("subtext", (0.35, 0.42, 0.48, 1))
+        self.hdr.color = ui_kit.COLORS["text"]
+        self.sub_lbl.color = ui_kit.COLORS["subtext"]
         self.notes_box.clear_widgets()
 
         notes = get_saved_notes()
+        cnt = len(notes)
+        self.sub_lbl.text = f"{cnt} saved sheet{'s' if cnt != 1 else ''}  •  Protected Offline View"
+
         if not notes:
-            self.notes_box.add_widget(
-                WrapLabel(
-                    text="No saved notes yet.\nComplete any quiz and tap 'Save Notes' to store its full MCQ sheet here.",
-                    color=THEME["text"],
-                    halign="center",
-                    size_hint_y=None,
-                )
+            empty = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                height=dp(146),
+                padding=dp(18),
+                spacing=dp(8),
+                radius=dp(16),
             )
+            badge = ui_kit.IconBadge(
+                icon=ui_kit.ICONS.get("book", "N"),
+                bg_color=ui_kit.COLORS["blue_soft"],
+                icon_color=ui_kit.COLORS["blue_dark"],
+                size=(dp(44), dp(44)),
+                pos_hint={"center_x": 0.5},
+            )
+            e_t = Label(
+                text="No Saved Notes Yet",
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="center",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(24),
+            )
+            e_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+            e_s = Label(
+                text="Complete any quiz and tap 'Save Notes' to store its full MCQ sheet here.",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
+                halign="center",
+                valign="top",
+            )
+            e_s.bind(size=lambda w, s: setattr(w, "text_size", s))
+            empty.add_widget(badge)
+            empty.add_widget(e_t)
+            empty.add_widget(e_s)
+            self.notes_box.add_widget(empty)
             return
 
         for item in notes:
             q_cnt = item.get("question_count", 0)
             subj = item.get("subject_name") or "General"
             topic = item.get("topic_name") or "Chapter Notes"
-            btn = ModernButton(
-                text=f"{topic}\n{subj}  |  {q_cnt} MCQs",
+
+            card = ui_kit.ElevatedCard(
+                orientation="horizontal",
                 size_hint_y=None,
-                height=62,
-                bg_color=(0.15, 0.48, 0.54, 1),
+                height=dp(78),
+                padding=[dp(12), dp(10), dp(12), dp(10)],
+                spacing=dp(12),
+                radius=dp(16),
             )
-            btn.bind(on_press=lambda x, rec=item: self._open_note(rec))
-            self.notes_box.add_widget(btn)
+            badge = ui_kit.IconBadge(
+                icon=ui_kit.ICONS.get("book", "N"),
+                bg_color=ui_kit.COLORS["blue_soft"],
+                icon_color=ui_kit.COLORS["blue_dark"],
+                size=(dp(44), dp(44)),
+            )
+            txt_col = BoxLayout(orientation="vertical", spacing=dp(2))
+            t_lbl = Label(
+                text=str(topic),
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="left",
+                valign="bottom",
+                shorten=True,
+                shorten_from="right",
+            )
+            t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+            s_lbl = Label(
+                text=f"{subj}  •  {q_cnt} MCQs",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
+                halign="left",
+                valign="top",
+                shorten=True,
+                shorten_from="right",
+            )
+            s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            txt_col.add_widget(t_lbl)
+            txt_col.add_widget(s_lbl)
+
+            open_btn = ui_kit.PillButton(
+                text="Open",
+                size_hint_x=None,
+                width=dp(92),
+                height=dp(38),
+            )
+            open_btn.bind(on_release=lambda x, rec=item: self._open_note(rec))
+
+            card.add_widget(badge)
+            card.add_widget(txt_col)
+            card.add_widget(open_btn)
+            self.notes_box.add_widget(card)
 
     def _open_note(self, note_record):
         reader = self.manager.get_screen("notes_reader")
         reader.load_note(note_record)
         goto(self.manager, "notes_reader", "left")
 
-
 class NotesReaderScreen(Screen):
+    """Modern ui_kit Protected Offline MCQ Study Sheet Reader (Light & Dark Mode ready)."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        wrap = BoxLayout(padding=12)
-        self.card = GlassCard(orientation="vertical", padding=14, spacing=8)
+        self._current_note = None
 
-        top = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        back_btn = ModernButton(text="Back", size_hint_x=None, width=80, bg_color=(0.36, 0.45, 0.52, 1))
-        back_btn.bind(on_press=lambda x: goto(self.manager, "saved_notes", "right"))
-        self.hdr = Label(text="[b]Chapter Notes[/b]", markup=True, font_size=19, color=THEME["text"])
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
+
+        # Top Bar
+        top = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=lambda x: goto(self.manager, "saved_notes", "right"))
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.hdr = Label(
+            text="Chapter Notes",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.sub_hdr = Label(
+            text="Protected Offline Study Sheet",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.sub_hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        title_col.add_widget(self.hdr)
+        title_col.add_widget(self.sub_hdr)
         top.add_widget(back_btn)
-        top.add_widget(self.hdr)
-        self.card.add_widget(top)
+        top.add_widget(title_col)
+        root.add_widget(top)
 
-        # PDF-like white paper sheet container inside app (no share/export)
-        self.paper = BoxLayout(orientation="vertical", padding=14, spacing=8)
-        with self.paper.canvas.before:
-            Color(0.98, 0.99, 0.99, 1)
-            self._paper_rect = RoundedRectangle(pos=self.paper.pos, size=self.paper.size, radius=[12])
-        self.paper.bind(pos=self._upd_paper, size=self._upd_paper)
-
-        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
-        self.sheet_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        # Scrollable Study Sheet
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, bar_width=dp(3))
+        self.sheet_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(16)],
+        )
         self.sheet_box.bind(minimum_height=self.sheet_box.setter("height"))
         scroll.add_widget(self.sheet_box)
-        self.paper.add_widget(scroll)
+        root.add_widget(scroll)
 
-        self.card.add_widget(self.paper)
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
 
-    def _upd_paper(self, *args):
-        self._paper_rect.pos = self.paper.pos
-        self._paper_rect.size = self.paper.size
+    def _wrap_lbl(self, text, font_size=None, bold=False, color=None, halign="left"):
+        lbl = Label(
+            text=text,
+            font_name=ui_kit.FONT_BOLD if bold else ui_kit.FONT_REGULAR,
+            font_size=font_size or ui_kit.METRICS["font_sub"],
+            color=color or ui_kit.COLORS["text"],
+            halign=halign,
+            valign="top",
+            size_hint_y=None,
+        )
+        lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(22))),
+        )
+        return lbl
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.hdr.color = THEME["text"]
+        self.hdr.color = ui_kit.COLORS["text"]
+        self.sub_hdr.color = ui_kit.COLORS["subtext"]
+        if self._current_note is not None:
+            self.load_note(self._current_note)
 
     def load_note(self, note_record):
+        self._current_note = note_record
         self.sheet_box.clear_widgets()
+
         subj = note_record.get("subject_name") or "General"
         topic = note_record.get("topic_name") or "Chapter Notes"
-        self.hdr.text = f"[b]{topic}[/b]"
-
-        prof = get_user_profile()
-        student_tag = prof.get("display_name") or prof.get("username") or prof.get("device_id") or "Student Copy"
-
-        header_markup = (
-            f"[b][color=#0E5A63]PUNJAB EXAM ACADEMY — STUDY SHEET[/color][/b]\n"
-            f"[b]Subject:[/b] {subj}   |   [b]Chapter:[/b] {topic}\n"
-            f"[size=12][color=#5A6A72]Licensed to: {student_tag}  •  t.me/pharmacyquizzz[/color][/size]\n"
-            f"[color=#B0C4C8]────────────────────────────────────────[/color]"
-        )
-        self.sheet_box.add_widget(
-            WrapLabel(
-                text=header_markup,
-                markup=True,
-                font_size=14,
-                color=(0.12, 0.16, 0.20, 1),
-                size_hint_y=None,
-            )
-        )
+        self.hdr.text = str(topic)
 
         try:
             questions = json.loads(note_record.get("questions_json") or "[]")
         except Exception:
             questions = []
 
-        for idx, q in enumerate(questions, 1):
-            ans = (q.get("correct_answer") or "").strip().upper()
-            expl = (q.get("explanation") or "").strip()
-            block = (
-                f"[b][color=#0F3D5E]Q{idx}. {q.get('question_text', '')}[/color][/b]\n"
-                f"   A) {q.get('option_a', '')}\n"
-                f"   B) {q.get('option_b', '')}\n"
-                f"   C) {q.get('option_c', '')}\n"
-                f"   D) {q.get('option_d', '')}\n"
-                f"[b][color=#136F4A]   ✔ Answer: {ans}[/color][/b]"
-            )
-            if expl:
-                block += f"\n[color=#334752]   Note: {expl}[/color]"
-            block += "\n[color=#D6E2E5]────────────────────────────────────────[/color]"
+        self.sub_hdr.text = f"{subj}  •  {len(questions)} MCQs"
 
-            self.sheet_box.add_widget(
-                WrapLabel(
-                    text=block,
-                    markup=True,
-                    font_size=14,
-                    color=(0.12, 0.15, 0.18, 1),
-                    size_hint_y=None,
+        prof = get_user_profile()
+        student_tag = prof.get("display_name") or prof.get("username") or prof.get("device_id") or "Student Copy"
+
+        # Study Sheet Header Card
+        hdr_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(14),
+            spacing=dp(4),
+            radius=dp(16),
+        )
+        hdr_card.bind(minimum_height=hdr_card.setter("height"))
+        hdr_card.add_widget(
+            self._wrap_lbl(
+                "RXBANK: PHARMA QUIZ — STUDY SHEET",
+                font_size=ui_kit.METRICS["font_tiny"],
+                bold=True,
+                color=ui_kit.COLORS["blue"],
+            )
+        )
+        hdr_card.add_widget(
+            self._wrap_lbl(
+                f"Subject: {subj}   |   Chapter: {topic}",
+                font_size=ui_kit.METRICS["font_sub"],
+                bold=True,
+                color=ui_kit.COLORS["text"],
+            )
+        )
+        hdr_card.add_widget(
+            self._wrap_lbl(
+                f"Licensed to: {student_tag}  •  t.me/pharmacyquizzz",
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
+            )
+        )
+        self.sheet_box.add_widget(hdr_card)
+
+        if not questions:
+            empty = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                height=dp(90),
+                padding=dp(16),
+                radius=dp(16),
+            )
+            empty.add_widget(
+                self._wrap_lbl(
+                    "No questions found in this saved sheet.",
+                    font_size=ui_kit.METRICS["font_sub"],
+                    color=ui_kit.COLORS["subtext"],
+                    halign="center",
                 )
             )
+            self.sheet_box.add_widget(empty)
+        else:
+            for idx, q in enumerate(questions, 1):
+                ans = (q.get("correct_answer") or "").strip().upper()
+                expl = (q.get("explanation") or "").strip()
 
-        footer_markup = (
-            "[size=12][color=#5A6A72]RxBank: Pharma Quiz • t.me/pharmacyquizzz • "
-            "In-App Protected Study Material[/color][/size]"
-        )
+                q_card = ui_kit.ElevatedCard(
+                    orientation="vertical",
+                    size_hint_y=None,
+                    padding=dp(14),
+                    spacing=dp(6),
+                    radius=dp(16),
+                )
+                q_card.bind(minimum_height=q_card.setter("height"))
+
+                q_card.add_widget(
+                    self._wrap_lbl(
+                        f"Q{idx}. {q.get('question_text', '')}",
+                        font_size=ui_kit.METRICS["font_h3"],
+                        bold=True,
+                        color=ui_kit.COLORS["text"],
+                    )
+                )
+
+                opts_txt = (
+                    f"A) {q.get('option_a', '')}\n"
+                    f"B) {q.get('option_b', '')}\n"
+                    f"C) {q.get('option_c', '')}\n"
+                    f"D) {q.get('option_d', '')}"
+                )
+                q_card.add_widget(
+                    self._wrap_lbl(
+                        opts_txt,
+                        font_size=ui_kit.METRICS["font_sub"],
+                        color=ui_kit.COLORS["text"],
+                    )
+                )
+
+                q_card.add_widget(
+                    self._wrap_lbl(
+                        f"Answer: {ans}",
+                        font_size=ui_kit.METRICS["font_sub"],
+                        bold=True,
+                        color=ui_kit.COLORS["success"],
+                    )
+                )
+
+                if expl:
+                    q_card.add_widget(
+                        self._wrap_lbl(
+                            f"Note: {expl}",
+                            font_size=ui_kit.METRICS["font_tiny"],
+                            color=ui_kit.COLORS["subtext"],
+                        )
+                    )
+
+                self.sheet_box.add_widget(q_card)
+
+        # Footer
         self.sheet_box.add_widget(
-            WrapLabel(
-                text=footer_markup,
-                markup=True,
+            self._wrap_lbl(
+                "RxBank: Pharma Quiz  •  t.me/pharmacyquizzz  •  In-App Protected Study Material",
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
                 halign="center",
-                font_size=12,
-                color=(0.35, 0.42, 0.48, 1),
-                size_hint_y=None,
             )
         )
 
 # --- SCREEN 2: CHAPTER & TOPIC BROWSER ---
 class BrowserScreen(Screen):
+    """Modern ui_kit Chapter & Topic Browser (Light & Dark Mode ready)."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.level = "chapters"
         self.cat_id = None
         self.cat_name = ""
 
-        wrap = BoxLayout(padding=16)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
-        self.bar, self.head = make_header("Browse", self.go_back)
-        self.card.add_widget(self.bar)
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
 
-        scroll = ScrollView()
-        self.list_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        # Top Bar
+        self.bar = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=self.go_back)
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.head = Label(
+            text="Browse",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.sub_head = Label(
+            text="Select a chapter",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.sub_head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        title_col.add_widget(self.head)
+        title_col.add_widget(self.sub_head)
+
+        self.bar.add_widget(back_btn)
+        self.bar.add_widget(title_col)
+        root.add_widget(self.bar)
+
+        # Scrollable List
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.list_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(12)],
+        )
         self.list_box.bind(minimum_height=self.list_box.setter("height"))
         scroll.add_widget(self.list_box)
-        self.card.add_widget(scroll)
+        root.add_widget(scroll)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.head.color = THEME["text"]
+        self.head.color = ui_kit.COLORS["text"]
+        self.sub_head.color = ui_kit.COLORS["subtext"]
 
     def go_back(self, instance):
         if self.level == "topics":
             self.load_chapters(self.cat_id, self.cat_name)
         else:
-            goto(self.manager, "home", "right")
+            go_back(self.manager, fallback="home")
+
+    def _add_empty_card(self, title_txt, sub_txt):
+        empty = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(104),
+            padding=dp(16),
+            spacing=dp(4),
+            radius=dp(16),
+        )
+        t = Label(
+            text=title_txt,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="center",
+            valign="bottom",
+        )
+        t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        s = Label(
+            text=sub_txt,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="center",
+            valign="top",
+        )
+        s.bind(size=lambda w, s: setattr(w, "text_size", s))
+        empty.add_widget(t)
+        empty.add_widget(s)
+        self.list_box.add_widget(empty)
+
+    def _make_row_card(self, title_txt, sub_txt, icon_key, bg_c, ic_c, btn_txt, on_tap):
+        card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(76),
+            padding=[dp(12), dp(10), dp(12), dp(10)],
+            spacing=dp(12),
+            radius=dp(16),
+        )
+        badge = ui_kit.IconBadge(
+            icon=ui_kit.ICONS.get(icon_key, "B"),
+            bg_color=bg_c,
+            icon_color=ic_c,
+            size=(dp(44), dp(44)),
+        )
+        txt_col = BoxLayout(orientation="vertical", spacing=dp(2))
+        t_lbl = Label(
+            text=title_txt,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        s_lbl = Label(
+            text=sub_txt,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        txt_col.add_widget(t_lbl)
+        txt_col.add_widget(s_lbl)
+
+        act_btn = ui_kit.PillButton(
+            text=btn_txt,
+            size_hint_x=None,
+            width=dp(92),
+            height=dp(38),
+        )
+        act_btn.bind(on_release=on_tap)
+
+        card.add_widget(badge)
+        card.add_widget(txt_col)
+        card.add_widget(act_btn)
+        return card
 
     def load_chapters(self, cat_id, cat_name):
         self.level = "chapters"
         self.cat_id = cat_id
         self.cat_name = cat_name
-        self.head.text = f"[b]{cat_name}[/b]"
+        self.head.text = str(cat_name)
+        self.sub_head.text = "Chapters"
         self.list_box.clear_widgets()
 
         conn = get_exam_conn()
         if not conn:
+            self._add_empty_card("Database Unavailable", "Sync exam_bank.db to browse chapters.")
             return
         try:
             subs = conn.execute(
-                "SELECT id, name FROM Subcategories WHERE cat_id=? ORDER BY id ASC", (cat_id,)
+                "SELECT s.id, s.name, "
+                "(SELECT COUNT(*) FROM SubSubcategories ss WHERE ss.subcat_id = s.id) AS t_cnt, "
+                "(SELECT COUNT(*) FROM Questions q JOIN SubSubcategories ss2 ON q.subsubcat_id = ss2.id WHERE ss2.subcat_id = s.id) AS q_cnt "
+                "FROM Subcategories s WHERE s.cat_id=? ORDER BY s.id ASC",
+                (cat_id,),
             ).fetchall()
-            # If only "All Mocks" exists, jump straight to topics for cleaner UX
+
             if len(subs) == 1 and subs[0]["name"] == "All Mocks":
                 self.load_topics(subs[0]["id"], cat_name, direct_from_home=True)
                 return
+
+            if not subs:
+                self._add_empty_card("No Chapters Yet", "Chapters for this subject will appear here.")
+                return
+
+            self.sub_head.text = f"{len(subs)} Chapters"
             for s in subs:
-                btn = ModernButton(text=s["name"], size_hint_y=None, height=52, bg_color=(0.15, 0.45, 0.68, 1))
-                btn.bind(on_press=lambda x, sid=s["id"], sname=s["name"]: self.load_topics(sid, sname))
-                self.list_box.add_widget(btn)
+                sub_txt = f"{s['t_cnt']} topics  •  {s['q_cnt']} MCQs"
+                card = self._make_row_card(
+                    title_txt=s["name"],
+                    sub_txt=sub_txt,
+                    icon_key="book",
+                    bg_c=ui_kit.COLORS["blue_soft"],
+                    ic_c=ui_kit.COLORS["blue_dark"],
+                    btn_txt="Open",
+                    on_tap=lambda x, sid=s["id"], sname=s["name"]: self.load_topics(sid, sname),
+                )
+                self.list_box.add_widget(card)
         finally:
             conn.close()
 
     def load_topics(self, sub_id, sub_name, direct_from_home=False):
         self.level = "chapters" if direct_from_home else "topics"
-        self.head.text = f"[b]{sub_name}[/b]"
+        self.head.text = str(sub_name)
+        self.sub_head.text = "Topics & Quizzes"
         self.list_box.clear_widgets()
 
         conn = get_exam_conn()
         if not conn:
+            self._add_empty_card("Database Unavailable", "Sync exam_bank.db to browse topics.")
             return
         try:
             topics = conn.execute(
@@ -1049,15 +2636,24 @@ class BrowserScreen(Screen):
                 "FROM SubSubcategories ss WHERE ss.subcat_id=? ORDER BY ss.id ASC",
                 (sub_id,),
             ).fetchall()
+
+            if not topics:
+                self._add_empty_card("No Topics Yet", "Topics for this chapter will appear here.")
+                return
+
+            self.sub_head.text = f"{len(topics)} Topics"
             for t in topics:
-                btn = ModernButton(
-                    text=f"{t['name']}  ({t['q_cnt']} MCQs)",
-                    size_hint_y=None, height=54, bg_color=(0.12, 0.55, 0.42, 1)
+                sub_txt = f"{t['q_cnt']} MCQs available"
+                card = self._make_row_card(
+                    title_txt=t["name"],
+                    sub_txt=sub_txt,
+                    icon_key="quiz",
+                    bg_c=ui_kit.COLORS["lime_soft"],
+                    ic_c=ui_kit.COLORS["lime_dark"],
+                    btn_txt="Start",
+                    on_tap=lambda x, tid=t["id"], tname=t["name"]: self.start_topic(tid, tname),
                 )
-                btn.bind(
-                    on_press=lambda x, tid=t["id"], tname=t["name"]: self.start_topic(tid, tname)
-                )
-                self.list_box.add_widget(btn)
+                self.list_box.add_widget(card)
         finally:
             conn.close()
 
@@ -1070,7 +2666,6 @@ class BrowserScreen(Screen):
             back_screen="browser",
         )
         goto(self.manager, "quiz", "left")
-
 
 REPORTS_DB_PATH = "/storage/emulated/0/Download/reported_mcqs.db"
 REPORT_REASONS = [
@@ -1131,6 +2726,21 @@ def _question_dedup_key(q):
 
 def _count_words(txt):
     return len([w for w in (txt or "").strip().split() if w])
+
+
+def get_reported_mcq_count(q):
+    qkey = _question_dedup_key(q)
+    conn = _get_reports_conn()
+    try:
+        row = conn.execute(
+            "SELECT report_count FROM Reported_MCQs WHERE question_key = ?",
+            (qkey,),
+        ).fetchone()
+        return int(row["report_count"] or 0) if row else 0
+    except Exception:
+        return 0
+    finally:
+        conn.close()
 
 
 def save_reported_mcq(q, selected_reasons, note_text):
@@ -1289,12 +2899,43 @@ def save_custom_test_run(
         conn.close()
 
 
+class _ChipBtn(Button):
+    """Lightweight rounded selectable button for TestYourselfScreen (Light & Dark safe)."""
+
+    def __init__(self, bg_rgba, fg_rgba, radius=dp(12), **kwargs):
+        super().__init__(**kwargs)
+        self.background_normal = ""
+        self.background_down = ""
+        self.background_color = (0, 0, 0, 0)
+        self.color = fg_rgba
+        self.font_name = kwargs.get("font_name", ui_kit.FONT_BOLD)
+        self.halign = kwargs.get("halign", "center")
+        self.valign = "middle"
+        self._radius = radius
+        with self.canvas.before:
+            self._bg_col = Color(*bg_rgba)
+            self._bg_rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[self._radius])
+        self.bind(pos=self._sync, size=self._sync)
+
+    def _sync(self, *args):
+        self._bg_rect.pos = self.pos
+        self._bg_rect.size = self.size
+        self.text_size = (max(self.width - dp(16), dp(20)), self.height)
+
+    def set_bg(self, bg_rgba):
+        self.set_style(bg_rgba, self.color)
+
+    def set_style(self, bg_rgba, fg_rgba=None):
+        self._bg_col.rgba = bg_rgba
+        if fg_rgba is not None:
+            self.color = fg_rgba
+
+
 class TestYourselfScreen(Screen):
+    """Modern ui_kit Custom Mixed Mock Test Builder, Runner & Stats."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        from kivy.uix.togglebutton import ToggleButton
-
-        self._ToggleButton = ToggleButton
         self.selected_cat_ids = set()
         self.selected_topic_ids = set()
         self.target_q_count = 40
@@ -1313,39 +2954,106 @@ class TestYourselfScreen(Screen):
         self.test_elapsed_sec = 0
         self.test_timer_ev = None
 
-        wrap = BoxLayout(padding=12)
-        self.card = GlassCard(orientation="vertical", padding=14, spacing=8)
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
 
         # Top Bar
-        top_bar = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        self.back_btn = ModernButton(text="< Home", size_hint_x=0.25, bg_color=(0.42, 0.44, 0.5, 1))
-        self.back_btn.bind(on_press=self._on_back_press)
+        top_bar = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(56),
+            padding=[dp(10), dp(8), dp(10), dp(8)],
+            spacing=dp(8),
+            radius=dp(16),
+        )
+        self.back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(86),
+            height=dp(38),
+        )
+        self.back_btn.bind(on_release=self._on_back_press)
+
         self.hdr_lbl = Label(
-            text="[b]Test Yourself (All Subjects)[/b]",
-            markup=True, font_size=17, color=THEME["text"]
+            text="Test Yourself",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
         )
-        self.stats_nav_btn = ModernButton(
-            text="Custom Stats", size_hint_x=0.28, bg_color=(0.22, 0.42, 0.68, 1)
+        self.hdr_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.stats_nav_btn = ui_kit.PillButton(
+            text="Stats",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
         )
-        self.stats_nav_btn.bind(on_press=self._toggle_stats_view)
+        self.stats_nav_btn.bind(on_release=self._toggle_stats_view)
+
         top_bar.add_widget(self.back_btn)
         top_bar.add_widget(self.hdr_lbl)
         top_bar.add_widget(self.stats_nav_btn)
-        self.card.add_widget(top_bar)
+        root.add_widget(top_bar)
 
-        self.notice_lbl = WrapLabel(
-            text="", font_size=12, color=(0.82, 0.45, 0.08, 1), size_hint_y=None
+        # Live Summary / Notice Strip
+        self.notice_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(44),
+            padding=[dp(12), dp(8), dp(12), dp(8)],
+            radius=dp(12),
         )
-        self.card.add_widget(self.notice_lbl)
+        self.notice_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["blue"],
+            halign="left",
+            valign="middle",
+        )
+        self.notice_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.notice_card.add_widget(self.notice_lbl)
+        root.add_widget(self.notice_card)
 
-        self.body_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
-        self.body_box = BoxLayout(orientation="vertical", spacing=8, size_hint_y=None)
+        # Scrollable Body
+        self.body_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, bar_width=dp(3))
+        self.body_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(12),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(16)],
+        )
         self.body_box.bind(minimum_height=self.body_box.setter("height"))
         self.body_scroll.add_widget(self.body_box)
-        self.card.add_widget(self.body_scroll)
+        root.add_widget(self.body_scroll)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
+
+    def _wrap_lbl(self, text, font_size=None, bold=False, color=None, markup=False):
+        lbl = Label(
+            text=text,
+            markup=markup,
+            font_name=ui_kit.FONT_BOLD if bold else ui_kit.FONT_REGULAR,
+            font_size=font_size or ui_kit.METRICS["font_sub"],
+            color=color or ui_kit.COLORS["text"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+        )
+        lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(22))),
+        )
+        return lbl
 
     def _on_back_press(self, instance):
         self._stop_test_timer()
@@ -1353,7 +3061,7 @@ class TestYourselfScreen(Screen):
             self.mode = "builder"
             self._render_builder()
         else:
-            goto(self.manager, "home", "right")
+            go_back(self.manager, fallback="home")
 
     def _toggle_stats_view(self, instance):
         self._stop_test_timer()
@@ -1374,9 +3082,7 @@ class TestYourselfScreen(Screen):
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.hdr_lbl.color = THEME["text"]
-        self.notice_lbl.color = THEME.get("subtext", (0.35, 0.45, 0.5, 1))
+        self.hdr_lbl.color = ui_kit.COLORS["text"]
         if self.mode == "stats":
             self._render_stats()
         elif self.mode == "builder":
@@ -1429,8 +3135,8 @@ class TestYourselfScreen(Screen):
     def _render_builder(self):
         self._stop_test_timer()
         self.mode = "builder"
-        self.hdr_lbl.text = "[b]Test Yourself (All Subjects)[/b]"
-        self.stats_nav_btn.text = "Custom Stats"
+        self.hdr_lbl.text = "Test Yourself"
+        self.stats_nav_btn.text = "Stats"
         self.body_box.clear_widgets()
 
         cats, topics_by_cat = self._fetch_subjects_and_topics()
@@ -1446,97 +3152,192 @@ class TestYourselfScreen(Screen):
         avail_q = self._available_question_count()
         effective_q = min(self.target_q_count, avail_q) if avail_q > 0 else 0
 
+        self.notice_lbl.color = ui_kit.COLORS["blue"]
         self.notice_lbl.text = (
-            f"Subjects: {len(self.selected_cat_ids)}/{len(cats)}  |  "
-            f"Topics: {len(self.selected_topic_ids)}  |  "
-            f"Pool: {avail_q} MCQs  |  Test Marks: {effective_q}"
+            f"Subjects: {len(self.selected_cat_ids)}/{len(cats)}  •  "
+            f"Topics: {len(self.selected_topic_ids)}  •  "
+            f"Pool: {avail_q} Qs  •  Marks: {effective_q}"
         )
 
-        # 1. Subject Selection (min 1, up to all)
-        subj_hdr = BoxLayout(size_hint_y=None, height=34, spacing=6)
-        subj_hdr.add_widget(
-            Label(text="[b]1. Select Subjects (1 to All)[/b]", markup=True, font_size=14, color=THEME["text"])
+        # 1. Subject Selection Card
+        sub_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(14),
+            spacing=dp(8),
+            radius=dp(16),
         )
-        b_all_sub = ModernButton(text="All Subjects", size_hint_x=0.34, bg_color=(0.18, 0.45, 0.66, 1))
-        b_all_sub.bind(on_press=lambda x: self._select_all_subjects(cats))
-        subj_hdr.add_widget(b_all_sub)
-        self.body_box.add_widget(subj_hdr)
+        sub_card.bind(minimum_height=sub_card.setter("height"))
+
+        subj_hdr = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(8))
+        s_t = Label(
+            text="1. Select Subjects",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+        )
+        s_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        b_all = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["blue_soft"],
+            fg_rgba=ui_kit.COLORS["blue_dark"],
+            text="Toggle All",
+            size_hint_x=None,
+            width=dp(100),
+            font_size=ui_kit.METRICS["font_tiny"],
+        )
+        b_all.bind(on_release=lambda x: self._select_all_subjects(cats))
+        subj_hdr.add_widget(s_t)
+        subj_hdr.add_widget(b_all)
+        sub_card.add_widget(subj_hdr)
 
         for c in cats:
             cid = c["id"]
-            tb = self._ToggleButton(
-                text=f"{c['name']} ({len(topics_by_cat.get(cid, []))} topics)",
-                state="down" if cid in self.selected_cat_ids else "normal",
-                size_hint_y=None, height=40, font_size=13
+            is_sel = cid in self.selected_cat_ids
+            btn = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["hero_bg"] if is_sel else ui_kit.COLORS["bg"],
+                fg_rgba=ui_kit.COLORS["white"] if is_sel else ui_kit.COLORS["text"],
+                text=f"{'[x] ' if is_sel else '[ ] '}{c['name']} ({len(topics_by_cat.get(cid, []))} topics)",
+                size_hint_y=None,
+                height=dp(42),
+                font_size=ui_kit.METRICS["font_sub"],
+                halign="left",
             )
-            tb.bind(on_press=lambda inst, c_id=cid: self._toggle_subject(c_id))
-            self.body_box.add_widget(tb)
+            btn.bind(on_release=lambda inst, c_id=cid: self._toggle_subject(c_id))
+            sub_card.add_widget(btn)
+        self.body_box.add_widget(sub_card)
 
-        # 2. Topic Selection from Selected Subjects
-        self.body_box.add_widget(
-            Label(
-                text="[b]2. Select Topics from Chosen Subjects[/b]",
-                markup=True, font_size=14, color=THEME["text"], size_hint_y=None, height=30
-            )
+        # 2. Topic Selection Card
+        top_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(14),
+            spacing=dp(8),
+            radius=dp(16),
         )
+        top_card.bind(minimum_height=top_card.setter("height"))
+
+        t_hdr = Label(
+            text="2. Select Topics",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
+        )
+        t_hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+        top_card.add_widget(t_hdr)
+
         if not self.selected_cat_ids:
-            self.body_box.add_widget(
-                Label(
-                    text="Select at least one subject above to choose topics.",
-                    font_size=12, color=THEME.get("subtext", (0.4, 0.45, 0.5, 1)), size_hint_y=None, height=28
+            top_card.add_widget(
+                self._wrap_lbl(
+                    "Select at least one subject above to choose topics.",
+                    font_size=ui_kit.METRICS["font_tiny"],
+                    color=ui_kit.COLORS["subtext"],
                 )
             )
         else:
             for cid in sorted(self.selected_cat_ids):
                 for t in topics_by_cat.get(cid, []):
                     tid = t["topic_id"]
-                    ttb = self._ToggleButton(
-                        text=f"[{t['cat_name']}] {t['topic_name']} ({t['q_count']} Qs)",
-                        state="down" if tid in self.selected_topic_ids else "normal",
-                        size_hint_y=None, height=40, font_size=12
+                    is_sel = tid in self.selected_topic_ids
+                    tbtn = _ChipBtn(
+                        bg_rgba=ui_kit.COLORS["lime"] if is_sel else ui_kit.COLORS["bg"],
+                        fg_rgba=ui_kit.COLORS["hero_bg"] if is_sel else ui_kit.COLORS["text"],
+                        text=f"{'[x] ' if is_sel else '[ ] '}[{t['cat_name']}] {t['topic_name']} ({t['q_count']} Qs)",
+                        size_hint_y=None,
+                        height=dp(42),
+                        font_size=ui_kit.METRICS["font_tiny"],
+                        halign="left",
                     )
-                    ttb.bind(on_press=lambda inst, t_id=tid: self._toggle_topic(t_id))
-                    self.body_box.add_widget(ttb)
+                    tbtn.bind(on_release=lambda inst, t_id=tid: self._toggle_topic(t_id))
+                    top_card.add_widget(tbtn)
+        self.body_box.add_widget(top_card)
 
-        # 3. Question Count (20 to 100) + Negative Marking (On / Off)
-        self.body_box.add_widget(
-            Label(
-                text=f"[b]3. Questions (20 - 100): Target {self.target_q_count}[/b]",
-                markup=True, font_size=14, color=THEME["text"], size_hint_y=None, height=30
-            )
+        # 3. Settings Card (Question Count + Negative Marking)
+        cfg_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(14),
+            spacing=dp(10),
+            radius=dp(16),
         )
-        cnt_row = BoxLayout(size_hint_y=None, height=40, spacing=6)
+        cfg_card.bind(minimum_height=cfg_card.setter("height"))
+
+        c_hdr = Label(
+            text=f"3. Questions (20–100): Target {self.target_q_count}",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
+        )
+        c_hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+        cfg_card.add_widget(c_hdr)
+
+        cnt_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
         for preset in (20, 40, 60, 80, 100):
-            pb = self._ToggleButton(
+            active = self.target_q_count == preset
+            pb = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["hero_bg"] if active else ui_kit.COLORS["bg"],
+                fg_rgba=ui_kit.COLORS["white"] if active else ui_kit.COLORS["text"],
                 text=str(preset),
-                state="down" if self.target_q_count == preset else "normal",
-                font_size=13, bold=True
+                font_size=ui_kit.METRICS["font_sub"],
             )
-            pb.bind(on_press=lambda inst, val=preset: self._set_target_count(val))
+            pb.bind(on_release=lambda inst, val=preset: self._set_target_count(val))
             cnt_row.add_widget(pb)
-        self.body_box.add_widget(cnt_row)
+        cfg_card.add_widget(cnt_row)
 
-        adj_row = BoxLayout(size_hint_y=None, height=38, spacing=8)
-        b_minus = ModernButton(text="-5", bg_color=(0.35, 0.38, 0.45, 1))
-        b_plus = ModernButton(text="+5", bg_color=(0.35, 0.38, 0.45, 1))
-        neg_btn = self._ToggleButton(
-            text="Negative Marking: ON (-0.25)" if self.neg_on else "Negative Marking: OFF",
-            state="down" if self.neg_on else "normal",
-            font_size=12, bold=True
+        step_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(8))
+        b_minus = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="-5 Questions",
+            font_size=ui_kit.METRICS["font_tiny"],
         )
-        b_minus.bind(on_press=lambda x: self._step_target_count(-5))
-        b_plus.bind(on_press=lambda x: self._step_target_count(5))
-        neg_btn.bind(on_press=lambda inst: self._toggle_neg_option())
-        adj_row.add_widget(b_minus)
-        adj_row.add_widget(b_plus)
-        adj_row.add_widget(neg_btn)
-        self.body_box.add_widget(adj_row)
+        b_plus = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="+5 Questions",
+            font_size=ui_kit.METRICS["font_tiny"],
+        )
+        b_minus.bind(on_release=lambda x: self._step_target_count(-5))
+        b_plus.bind(on_release=lambda x: self._step_target_count(5))
+        step_row.add_widget(b_minus)
+        step_row.add_widget(b_plus)
+        cfg_card.add_widget(step_row)
 
-        start_btn = ModernButton(
+        neg_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(10))
+        neg_lbl = Label(
+            text="Negative Marking (-0.25)",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+        )
+        neg_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        neg_sw = ui_kit.ModernSwitch(size_hint=(None, None), size=(dp(56), dp(36)))
+        neg_sw.active = bool(self.neg_on)
+        neg_sw.bind(active=lambda inst, val: self._set_neg_option(val))
+        neg_row.add_widget(neg_lbl)
+        neg_row.add_widget(neg_sw)
+        cfg_card.add_widget(neg_row)
+
+        self.body_box.add_widget(cfg_card)
+
+        # Start CTA
+        start_btn = ui_kit.PillButton(
             text="Start Mixed Test",
-            size_hint_y=None, height=48, bg_color=(0.1, 0.58, 0.35, 1)
+            size_hint_y=None,
+            height=dp(50),
         )
-        start_btn.bind(on_press=self._start_custom_test)
+        start_btn.bind(on_release=self._start_custom_test)
         self.body_box.add_widget(start_btn)
 
     def _select_all_subjects(self, cats):
@@ -1570,22 +3371,24 @@ class TestYourselfScreen(Screen):
         self.target_q_count = max(20, min(100, int(self.target_q_count) + int(delta)))
         self._render_builder()
 
-    def _toggle_neg_option(self):
-        self.neg_on = not self.neg_on
-        self._render_builder()
+    def _set_neg_option(self, val):
+        self.neg_on = bool(val)
 
     def _start_custom_test(self, instance):
         import random
 
         if not self.selected_cat_ids:
+            self.notice_lbl.color = ui_kit.COLORS["danger"]
             self.notice_lbl.text = "Select at least 1 subject first."
             return
         if not self.selected_topic_ids:
+            self.notice_lbl.color = ui_kit.COLORS["danger"]
             self.notice_lbl.text = "Select at least 1 topic from your chosen subjects."
             return
 
         conn = get_exam_conn()
         if not conn:
+            self.notice_lbl.color = ui_kit.COLORS["danger"]
             self.notice_lbl.text = "Could not open exam_bank.db."
             return
         try:
@@ -1608,6 +3411,7 @@ class TestYourselfScreen(Screen):
             conn.close()
 
         if not pool:
+            self.notice_lbl.color = ui_kit.COLORS["danger"]
             self.notice_lbl.text = "No MCQs found in the selected topics."
             return
 
@@ -1623,13 +3427,16 @@ class TestYourselfScreen(Screen):
         self.test_wrong = 0
         self.test_skipped = 0
         self.test_elapsed_sec = 0
-        self.test_subjects_label = ", ".join(sorted({q.get("cat_name", "") for q in self.test_questions if q.get("cat_name")}))
+        self.test_subjects_label = ", ".join(
+            sorted({q.get("cat_name", "") for q in self.test_questions if q.get("cat_name")})
+        )
         self.mode = "running"
 
+        self.notice_lbl.color = ui_kit.COLORS["blue"]
         if actual_limit < requested:
-            self.notice_lbl.text = f"Using {actual_limit} available MCQs (requested {requested}). Total marks: {actual_limit}."
+            self.notice_lbl.text = f"Using {actual_limit} available MCQs (requested {requested})  •  Max Marks: {actual_limit}"
         else:
-            self.notice_lbl.text = f"Mixed Test: {actual_limit} MCQs | Max Marks: {actual_limit} | Neg: {'ON' if self.neg_on else 'OFF'}"
+            self.notice_lbl.text = f"Mixed Test: {actual_limit} MCQs  •  Max Marks: {actual_limit}  •  Neg: {'ON' if self.neg_on else 'OFF'}"
 
         self._stop_test_timer()
         self.test_timer_ev = Clock.schedule_interval(self._tick_test, 1)
@@ -1640,15 +3447,45 @@ class TestYourselfScreen(Screen):
         total_q = len(self.test_questions)
         q = self.test_questions[self.test_index]
         self.test_answered = False
-        self.hdr_lbl.text = f"[b]Mixed Q {self.test_index + 1} / {total_q}[/b]"
+        self.hdr_lbl.text = f"Mixed Q {self.test_index + 1} / {total_q}"
 
-        q_lbl = WrapLabel(
-            text=f"[{q.get('cat_name', 'Mixed')}] Q{self.test_index + 1}. {q['question_text']}",
-            font_size=15, bold=True, color=THEME["text"], size_hint_y=None
+        # Question Card
+        q_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(16),
+            spacing=dp(6),
+            radius=dp(16),
         )
-        self.body_box.add_widget(q_lbl)
+        q_card.bind(minimum_height=q_card.setter("height"))
+        q_card.add_widget(
+            self._wrap_lbl(
+                q.get("cat_name", "Mixed").upper(),
+                font_size=ui_kit.METRICS["font_tiny"],
+                bold=True,
+                color=ui_kit.COLORS["blue"],
+            )
+        )
+        q_card.add_widget(
+            self._wrap_lbl(
+                f"Q{self.test_index + 1}. {q['question_text']}",
+                font_size=ui_kit.METRICS["font_h3"],
+                bold=True,
+                color=ui_kit.COLORS["text"],
+            )
+        )
+        self.body_box.add_widget(q_card)
 
-        exp_lbl = WrapLabel(text="", font_size=12, color=(0.1, 0.5, 0.25, 1), size_hint_y=None)
+        exp_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(12),
+            radius=dp(14),
+        )
+        exp_card.bind(minimum_height=exp_card.setter("height"))
+        exp_lbl = self._wrap_lbl("", font_size=ui_kit.METRICS["font_tiny"], color=ui_kit.COLORS["success"])
+        exp_card.add_widget(exp_lbl)
+
         opt_btns = {}
 
         def _choose_opt(chosen_key):
@@ -1658,36 +3495,55 @@ class TestYourselfScreen(Screen):
             correct = (q.get("correct_answer") or "").strip().upper()
             if chosen_key == correct:
                 self.test_correct += 1
-                opt_btns[chosen_key].set_bg((0.12, 0.6, 0.32, 1))
+                opt_btns[chosen_key].set_style(ui_kit.COLORS["success"], ui_kit.COLORS["white"])
+                exp_lbl.color = ui_kit.COLORS["success"]
                 exp_lbl.text = f"Correct! {q.get('explanation') or ''}"
             else:
                 self.test_wrong += 1
-                opt_btns[chosen_key].set_bg((0.75, 0.22, 0.2, 1))
+                try:
+                    trigger_wrong_vibration()
+                except Exception:
+                    pass
+                opt_btns[chosen_key].set_style(ui_kit.COLORS["danger"], ui_kit.COLORS["white"])
                 if correct in opt_btns:
-                    opt_btns[correct].set_bg((0.12, 0.6, 0.32, 1))
+                    opt_btns[correct].set_style(ui_kit.COLORS["success"], ui_kit.COLORS["white"])
                 pen_note = f" (-{NEG_MARK_PENALTY})" if self.neg_on else ""
+                exp_lbl.color = ui_kit.COLORS["danger"]
                 exp_lbl.text = f"Wrong{pen_note}. Answer: {correct}. {q.get('explanation') or ''}"
 
         for k, col_name in (("A", "option_a"), ("B", "option_b"), ("C", "option_c"), ("D", "option_d")):
-            btn = ModernButton(
+            btn = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["card"],
+                fg_rgba=ui_kit.COLORS["text"],
                 text=f"{k}. {q.get(col_name, '')}",
-                size_hint_y=None, height=48, bg_color=(0.16, 0.42, 0.65, 1)
+                size_hint_y=None,
+                height=dp(52),
+                font_size=ui_kit.METRICS["font_sub"],
+                halign="left",
+                radius=dp(14),
             )
-            btn.bind(on_press=lambda inst, key=k: _choose_opt(key))
+            btn.bind(on_release=lambda inst, key=k: _choose_opt(key))
             opt_btns[k] = btn
             self.body_box.add_widget(btn)
 
-        self.body_box.add_widget(exp_lbl)
+        self.body_box.add_widget(exp_card)
 
-        nav_row = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        b_skip = ModernButton(text="Skip", bg_color=(0.45, 0.45, 0.5, 1))
-        is_last = self.test_index >= total_q - 1
-        b_next = ModernButton(
-            text="Finish Test" if is_last else "Next >",
-            bg_color=(0.1, 0.58, 0.35, 1)
+        nav_row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+        b_skip = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["muted"],
+            fg_rgba=ui_kit.COLORS["white"],
+            text="Skip",
+            size_hint_x=0.38,
+            font_size=ui_kit.METRICS["font_sub"],
         )
-        b_skip.bind(on_press=lambda x: self._advance_test(skipped=True))
-        b_next.bind(on_press=lambda x: self._advance_test(skipped=False))
+        is_last = self.test_index >= total_q - 1
+        b_next = ui_kit.PillButton(
+            text="Finish Test" if is_last else "Next >",
+            size_hint_x=0.62,
+            height=dp(46),
+        )
+        b_skip.bind(on_release=lambda x: self._advance_test(skipped=True))
+        b_next.bind(on_release=lambda x: self._advance_test(skipped=False))
         nav_row.add_widget(b_skip)
         nav_row.add_widget(b_next)
         self.body_box.add_widget(nav_row)
@@ -1723,30 +3579,58 @@ class TestYourselfScreen(Screen):
             time_used=self.test_elapsed_sec,
         )
 
-        self.hdr_lbl.text = "[b]Custom Test Completed[/b]"
+        self.hdr_lbl.text = "Test Completed"
         self.body_box.clear_widgets()
 
         mins, secs = divmod(self.test_elapsed_sec, 60)
-        summary_txt = (
-            f"[b]Score: {final_score:.2f} / {max_marks:.0f}[/b]\n"
-            f"Right: {self.test_correct}  |  Wrong: {self.test_wrong}  |  Skipped: {self.test_skipped}\n"
-            f"Negative Marking: {'ON (-0.25)' if self.neg_on else 'OFF'}  |  Time: {mins:02d}:{secs:02d}\n"
-            f"Subjects: {self.test_subjects_label or '-'}"
+        sum_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(18),
+            spacing=dp(8),
+            radius=dp(16),
         )
-        self.body_box.add_widget(
-            WrapLabel(text=summary_txt, markup=True, font_size=14, color=THEME["text"], size_hint_y=None)
+        sum_card.bind(minimum_height=sum_card.setter("height"))
+        sum_card.add_widget(
+            self._wrap_lbl(
+                f"Score: {final_score:.2f} / {max_marks:.0f}",
+                font_size=ui_kit.METRICS["font_h1"],
+                bold=True,
+                color=ui_kit.COLORS["blue"],
+            )
         )
+        sum_card.add_widget(
+            self._wrap_lbl(
+                f"Right: {self.test_correct}  •  Wrong: {self.test_wrong}  •  Skipped: {self.test_skipped}\n"
+                f"Negative Marking: {'ON (-0.25)' if self.neg_on else 'OFF'}  •  Time: {mins:02d}:{secs:02d}\n"
+                f"Subjects: {self.test_subjects_label or '-'}",
+                font_size=ui_kit.METRICS["font_sub"],
+                color=ui_kit.COLORS["text"],
+            )
+        )
+        self.body_box.add_widget(sum_card)
 
-        b_stats = ModernButton(text="View Custom Stats", size_hint_y=None, height=46, bg_color=(0.22, 0.42, 0.68, 1))
-        b_again = ModernButton(text="Build Another Test", size_hint_y=None, height=46, bg_color=(0.1, 0.58, 0.35, 1))
-        b_stats.bind(on_press=lambda x: self._render_stats())
-        b_again.bind(on_press=lambda x: self._render_builder())
+        b_stats = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["hero_bg"],
+            fg_rgba=ui_kit.COLORS["white"],
+            text="View Custom Stats",
+            size_hint_y=None,
+            height=dp(48),
+            font_size=ui_kit.METRICS["font_sub"],
+        )
+        b_again = ui_kit.PillButton(
+            text="Build Another Test",
+            size_hint_y=None,
+            height=dp(48),
+        )
+        b_stats.bind(on_release=lambda x: self._render_stats())
+        b_again.bind(on_release=lambda x: self._render_builder())
         self.body_box.add_widget(b_stats)
         self.body_box.add_widget(b_again)
 
     def _render_stats(self):
         self.mode = "stats"
-        self.hdr_lbl.text = "[b]Test Yourself Stats[/b]"
+        self.hdr_lbl.text = "Custom Stats"
         self.stats_nav_btn.text = "Builder"
         self.body_box.clear_widgets()
 
@@ -1770,29 +3654,56 @@ class TestYourselfScreen(Screen):
         avg_acc = float(agg["avg_acc"] if agg else 0.0)
         best_sc = float(agg["best_score"] if agg else 0.0)
 
+        self.notice_lbl.color = ui_kit.COLORS["blue"]
         self.notice_lbl.text = (
-            f"Custom Tests: {runs_cnt}  |  Avg Accuracy: {avg_acc:.1f}%  |  Best Score: {best_sc:.2f}"
+            f"Runs: {runs_cnt}  •  Avg Accuracy: {avg_acc:.1f}%  •  Best Score: {best_sc:.2f}"
         )
 
         if not recent:
-            self.body_box.add_widget(
-                Label(
-                    text="No custom tests recorded yet. Build one to see separate stats here.",
-                    font_size=13, color=THEME.get("subtext", (0.4, 0.45, 0.5, 1)), size_hint_y=None, height=36
+            empty = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                height=dp(96),
+                padding=dp(16),
+                radius=dp(16),
+            )
+            empty.add_widget(
+                self._wrap_lbl(
+                    "No custom tests recorded yet. Build one to see your stats here.",
+                    font_size=ui_kit.METRICS["font_sub"],
+                    color=ui_kit.COLORS["subtext"],
                 )
             )
+            self.body_box.add_widget(empty)
             return
 
         for r in recent:
             neg_str = "Neg ON" if r["neg_marking"] else "Neg OFF"
-            line = (
-                f"[b]Score {r['score']:.2f} / {r['max_marks']:.0f}[/b] ({r['accuracy_pct']:.1f}%) · {neg_str}\n"
-                f"Right {r['correct_count']} / Wrong {r['wrong_count']} / Skip {r['skipped_count']} · {r['created_at']}\n"
-                f"Subjects: {r['subjects_summary'] or '-'}"
+            rcard = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                padding=dp(14),
+                spacing=dp(4),
+                radius=dp(16),
             )
-            self.body_box.add_widget(
-                WrapLabel(text=line, markup=True, font_size=12, color=THEME["text"], size_hint_y=None)
+            rcard.bind(minimum_height=rcard.setter("height"))
+            rcard.add_widget(
+                self._wrap_lbl(
+                    f"Score {r['score']:.2f} / {r['max_marks']:.0f}  ({r['accuracy_pct']:.1f}%)  •  {neg_str}",
+                    font_size=ui_kit.METRICS["font_h3"],
+                    bold=True,
+                    color=ui_kit.COLORS["text"],
+                )
             )
+            rcard.add_widget(
+                self._wrap_lbl(
+                    f"Right {r['correct_count']}  •  Wrong {r['wrong_count']}  •  Skip {r['skipped_count']}  •  {r['created_at']}\n"
+                    f"Subjects: {r['subjects_summary'] or '-'}",
+                    font_size=ui_kit.METRICS["font_tiny"],
+                    color=ui_kit.COLORS["subtext"],
+                )
+            )
+            self.body_box.add_widget(rcard)
 
 # --- SCREEN 3: QUIZ ENGINE (TIMER + NEGATIVE MARKING + STRICT ASC ORDER) ---
 class QuizScreen(Screen):
@@ -1805,8 +3716,6 @@ class QuizScreen(Screen):
         self.subject_name = "General"
         self.questions_data = []
         self.ssid = 0
-        self.subject_name = ""
-        self.ssid = 0
         self.back_screen = "home"
         self.timer_ev = None
         self.remaining_sec = 0
@@ -1814,122 +3723,298 @@ class QuizScreen(Screen):
         self.neg_marking = False
         self.answered_current = False
 
-        wrap = BoxLayout(padding=14)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        # Keep self.card compatible with on_pre_enter()
+        self.card = root
+        self.card.refresh = lambda *a: None
 
-        # Top Bar: Quit | Timer | Neg Mark Switch
-        top = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        b_quit = ModernButton(text="Quit", size_hint_x=0.22, bg_color=(0.55, 0.2, 0.2, 1))
-        b_quit.bind(on_press=self.quit_quiz)
-        self.timer_lbl = Label(text="00:00", bold=True, font_size=18, color=(0.85, 0.25, 0.15, 1), size_hint_x=0.33)
+        # 1. TOP BAR: Quit | Timer Pill | Neg Marking Switch (set at start)
+        top_card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(54),
+            padding=[dp(10), dp(6), dp(10), dp(6)],
+            spacing=dp(8),
+            radius=dp(16),
+        )
+        self.b_quit = _ChipBtn(
+            bg_rgba=ui_kit.COLORS.get("danger_soft", (0.98, 0.88, 0.88, 1)),
+            fg_rgba=ui_kit.COLORS["danger"],
+            text="Quit",
+            size_hint_x=None,
+            width=dp(72),
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(12),
+        )
+        self.b_quit.bind(on_release=self.quit_quiz)
+        b_quit = self.b_quit
 
-        neg_box = BoxLayout(size_hint_x=0.45, spacing=4)
-        self.neg_lbl = Label(text="-0.25 Neg", font_size=13, color=THEME["text"], bold=True)
-        self.neg_switch = Switch(active=False)
+        self.timer_lbl = Label(
+            text="00:00",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=sp(17),
+            color=ui_kit.COLORS["danger"],
+            size_hint_x=0.34,
+            halign="center",
+            valign="middle",
+        )
+        self.timer_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        neg_box = BoxLayout(size_hint_x=0.46, spacing=dp(4))
+        self.neg_lbl = Label(
+            text="-0.25 Neg",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["text"],
+            halign="right",
+            valign="middle",
+        )
+        self.neg_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.neg_switch = ui_kit.ModernSwitch(active=False, size_hint=(None, None), size=(dp(52), dp(36)))
         self.neg_switch.bind(active=self._toggle_neg)
         neg_box.add_widget(self.neg_lbl)
         neg_box.add_widget(self.neg_switch)
 
-        top.add_widget(b_quit)
-        top.add_widget(self.timer_lbl)
-        top.add_widget(neg_box)
-        self.card.add_widget(top)
+        top_card.add_widget(b_quit)
+        top_card.add_widget(self.timer_lbl)
+        top_card.add_widget(neg_box)
+        root.add_widget(top_card)
 
-        prog_row = BoxLayout(size_hint_y=None, height=34, spacing=8)
+        # 2. QUIZ STATUS BAR (Topic + Completed Counter + Report MCQ + Progress Bar)
+        status_box = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(44), spacing=dp(6))
+        prog_row = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(8))
         self.progress_lbl = Label(
-            text="Q 1 / 1", size_hint_x=0.74, height=34, bold=True,
-            color=THEME["subtext"], halign="left", valign="middle"
+            text="Q 1 / 1",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
         )
-        self.progress_lbl.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
-        self.report_btn = ModernButton(
-            text="Report", size_hint_x=0.26, height=32, bg_color=(0.75, 0.25, 0.18, 1)
+        self.progress_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.report_btn = _ChipBtn(
+            bg_rgba=ui_kit.COLORS.get("danger_soft", (0.98, 0.88, 0.88, 1)),
+            fg_rgba=ui_kit.COLORS["danger"],
+            text="Report",
+            size_hint_x=None,
+            width=dp(100),
+            height=dp(30),
+            font_size=ui_kit.METRICS["font_tiny"],
+            radius=dp(10),
         )
-        self.report_btn.bind(on_press=self.open_report_popup)
+        self.report_btn.bind(on_release=self.open_report_popup)
         prog_row.add_widget(self.progress_lbl)
         prog_row.add_widget(self.report_btn)
-        self.card.add_widget(prog_row)
 
-        # Scrollable Question + Options
-        scroll = ScrollView()
-        body = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        self.progress_bar = ui_kit.ThinProgressBar(value=0, fill_color=ui_kit.COLORS["lime"])
+        status_box.add_widget(prog_row)
+        status_box.add_widget(self.progress_bar)
+        root.add_widget(status_box)
+
+        # 3. SCROLLABLE QUESTION CARD + OPTIONS + EXPLANATION
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        body = BoxLayout(orientation="vertical", spacing=dp(10), size_hint_y=None, padding=[0, dp(2), 0, dp(8)])
         body.bind(minimum_height=body.setter("height"))
 
-        self.q_lbl = WrapLabel(text="", font_size=18, bold=True, color=THEME["text"], size_hint_y=None)
-        body.add_widget(self.q_lbl)
+        q_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=dp(16),
+            size_hint_y=None,
+        )
+        q_card.bind(minimum_height=q_card.setter("height"))
+        self.q_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=sp(16),
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            height=dp(44),
+        )
+        self.q_lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(8), dp(40))),
+        )
+        q_card.add_widget(self.q_lbl)
+        body.add_widget(q_card)
 
         self.opt_btns = {}
         for key in ("A", "B", "C", "D"):
-            b = ModernButton(text="", size_hint_y=None, height=54, bg_color=(0.16, 0.42, 0.65, 1))
-            b.bind(on_press=lambda x, k=key: self.select_option(k))
+            b = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["card"],
+                fg_rgba=ui_kit.COLORS["text"],
+                text="",
+                size_hint_y=None,
+                height=dp(56),
+                font_size=ui_kit.METRICS["font_sub"],
+                radius=dp(14),
+            )
+            b.halign = "left"
+            b.valign = "middle"
+            b.padding = (dp(14), dp(8))
+            b.bind(size=lambda w, s: setattr(w, "text_size", (max(s[0] - dp(28), dp(80)), None)))
+            b.bind(on_release=lambda x, k=key: self.select_option(k))
             self.opt_btns[key] = b
             body.add_widget(b)
 
-        self.exp_lbl = WrapLabel(text="", font_size=14, color=(0.1, 0.5, 0.25, 1), size_hint_y=None)
+        self.exp_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["success"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            height=0,
+        )
+        self.exp_lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", 0 if not w.text else max(val[1] + dp(8), dp(24))),
+            text=lambda w, val: setattr(w, "height", 0 if not val else max(w.texture_size[1] + dp(8), dp(24))),
+        )
         body.add_widget(self.exp_lbl)
 
         scroll.add_widget(body)
-        self.card.add_widget(scroll)
+        root.add_widget(scroll)
 
-        # Bottom Controls
-        bot = BoxLayout(size_hint_y=None, height=48, spacing=10)
-        self.skip_btn = ModernButton(text="Skip", size_hint_x=0.35, bg_color=(0.45, 0.45, 0.5, 1))
-        self.skip_btn.bind(on_press=self.skip_question)
-        self.next_btn = ModernButton(text="Next >", size_hint_x=0.65, bg_color=(0.1, 0.58, 0.35, 1))
-        self.next_btn.bind(on_press=self.next_question)
+        # 4. BOTTOM CONTROLS: Skip | Next / Finish
+        bot = BoxLayout(
+            size_hint_y=None,
+            height=dp(58),
+            padding=[0, dp(2), 0, dp(8)],
+            spacing=dp(10),
+        )
+        self.skip_btn = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["card"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Skip",
+            size_hint_x=0.34,
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(16),
+        )
+        self.skip_btn.bind(on_release=self.skip_question)
+        self.next_btn = ui_kit.PillButton(
+            text="Next >",
+            size_hint_x=0.66,
+            height=dp(48),
+        )
+        self.next_btn.bind(on_release=self.next_question)
         bot.add_widget(self.skip_btn)
         bot.add_widget(self.next_btn)
-        self.card.add_widget(bot)
+        root.add_widget(bot)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
 
     def open_report_popup(self, instance=None):
         if not self.questions or self.index >= len(self.questions):
             return
+        sync_theme()
         q = self.questions[self.index]
-        from kivy.uix.boxlayout import BoxLayout
-        from kivy.uix.togglebutton import ToggleButton
-        from kivy.uix.textinput import TextInput
-        from kivy.uix.label import Label
-        from kivy.uix.popup import Popup
+        Popup = ui_kit.SafePopup
 
-        box = BoxLayout(orientation="vertical", padding=12, spacing=8)
-        qid_disp = q.get("id") if q.get("id") is not None else "N/A"
-        box.add_widget(
-            Label(
-                text=f"Report Question (ID: {qid_disp}) — Select reason(s):",
-                size_hint_y=None, height=26, bold=True, color=(1, 1, 1, 1)
-            )
+        card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=dp(16),
+            spacing=dp(10),
+            radius=dp(18),
         )
+        qid_disp = q.get("id") if q.get("id") is not None else "N/A"
+        hdr = Label(
+            text=f"Report MCQ (ID: {qid_disp})",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
+        )
+        hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
 
-        reason_grid = BoxLayout(orientation="vertical", spacing=6, size_hint_y=None, height=160)
-        reason_toggles = {}
-        row1 = BoxLayout(spacing=6, size_hint_y=None, height=48)
-        row2 = BoxLayout(spacing=6, size_hint_y=None, height=48)
-        row3 = BoxLayout(spacing=6, size_hint_y=None, height=48)
-        for idx, rname in enumerate(REPORT_REASONS):
-            tb = ToggleButton(text=rname, font_size=12, size_hint_y=None, height=46)
-            reason_toggles[rname] = tb
-            if idx < 2:
-                row1.add_widget(tb)
-            elif idx < 4:
-                row2.add_widget(tb)
+        sub = Label(
+            text="Select one or more reasons:",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(hdr)
+        card.add_widget(sub)
+
+        selected_reasons = set()
+        reason_grid = BoxLayout(orientation="vertical", spacing=dp(6), size_hint_y=None, height=dp(146))
+        row1 = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(44))
+        row2 = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(44))
+        row3 = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(44))
+
+        def _toggle_reason(rname, chip):
+            if rname in selected_reasons:
+                selected_reasons.remove(rname)
+                chip.set_style(ui_kit.COLORS["bg"], ui_kit.COLORS["text"])
             else:
-                row3.add_widget(tb)
+                selected_reasons.add(rname)
+                chip.set_style(ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"])
+
+        for idx, rname in enumerate(REPORT_REASONS):
+            chip = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["bg"],
+                fg_rgba=ui_kit.COLORS["text"],
+                text=rname,
+                font_size=ui_kit.METRICS["font_tiny"],
+                radius=dp(12),
+            )
+            chip.bind(on_release=lambda inst, name=rname: _toggle_reason(name, inst))
+            if idx < 2:
+                row1.add_widget(chip)
+            elif idx < 4:
+                row2.add_widget(chip)
+            else:
+                row3.add_widget(chip)
+
         reason_grid.add_widget(row1)
         reason_grid.add_widget(row2)
         reason_grid.add_widget(row3)
-        box.add_widget(reason_grid)
+        card.add_widget(reason_grid)
 
         wc_lbl = Label(
             text="Custom error note (max 20 words): 0 / 20 words",
-            size_hint_y=None, height=24, font_size=12, color=(0.85, 0.9, 0.95, 1)
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
         )
-        box.add_widget(wc_lbl)
+        wc_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(wc_lbl)
 
         note_in = TextInput(
             hint_text="Optional extra detail (up to 20 words)...",
-            multiline=True, size_hint_y=None, height=68, font_size=13
+            multiline=True,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            background_normal="",
+            background_active="",
+            background_color=ui_kit.COLORS["bg"],
+            foreground_color=ui_kit.COLORS["text"],
+            hint_text_color=ui_kit.COLORS["subtext"],
+            cursor_color=ui_kit.COLORS["blue"],
+            padding=[dp(10), dp(8), dp(10), dp(8)],
+            size_hint_y=None,
+            height=dp(68),
         )
 
         def _on_note_text(inst, val):
@@ -1943,23 +4028,53 @@ class QuizScreen(Screen):
             wc_lbl.text = f"Custom error note (max 20 words): {len(words)} / 20 words"
 
         note_in.bind(text=_on_note_text)
-        box.add_widget(note_in)
+        card.add_widget(note_in)
 
-        status_lbl = Label(text="", size_hint_y=None, height=22, font_size=12, color=(1, 0.85, 0.3, 1))
-        box.add_widget(status_lbl)
+        status_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["danger"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
+        )
+        status_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(status_lbl)
 
-        btn_row = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        cancel_btn = ModernButton(text="Cancel", bg_color=(0.35, 0.35, 0.4, 1))
-        submit_btn = ModernButton(text="Submit Report", bg_color=(0.12, 0.58, 0.35, 1))
+        btn_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        cancel_btn = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Cancel",
+            size_hint_x=0.38,
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(14),
+        )
+        submit_btn = ui_kit.PillButton(
+            text="Submit Report",
+            size_hint_x=0.62,
+            height=dp(44),
+        )
         btn_row.add_widget(cancel_btn)
         btn_row.add_widget(submit_btn)
-        box.add_widget(btn_row)
+        card.add_widget(btn_row)
 
-        pop = Popup(title="Report MCQ", content=box, size_hint=(0.92, 0.72))
-        cancel_btn.bind(on_press=pop.dismiss)
+        pop = Popup(
+            title="",
+            separator_height=0,
+            background="",
+            background_color=(0, 0, 0, 0),
+            content=card,
+            size_hint=(0.92, None),
+            height=dp(430),
+            auto_dismiss=True,
+        )
+        cancel_btn.bind(on_release=pop.dismiss)
 
         def _do_submit(btn_inst):
-            chosen = [r for r, tb in reason_toggles.items() if tb.state == "down"]
+            chosen = [r for r in REPORT_REASONS if r in selected_reasons]
             note_val = note_in.text.strip()
             if not chosen and not note_val:
                 status_lbl.text = "Select a reason or type a short note (<=20 words)."
@@ -1968,25 +4083,37 @@ class QuizScreen(Screen):
                 status_lbl.text = "Note must be 20 words or fewer."
                 return
             mode, cnt = save_reported_mcq(q, chosen, note_val)
+            sync_reported_mcq_async(q, chosen, note_val)
             if hasattr(self, "report_btn"):
                 self.report_btn.text = f"Reported ({cnt})"
-                self.report_btn.set_bg((0.35, 0.45, 0.55, 1))
+                if hasattr(self.report_btn, "set_bg"):
+                    self.report_btn.set_style(ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"])
+                elif hasattr(self.report_btn, "set_style"):
+                    self.report_btn.set_style(ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"])
             pop.dismiss()
             if hasattr(self, "exp_lbl"):
                 tag = "Updated existing report" if mode == "updated" else "Report saved"
                 self.exp_lbl.text = f"{tag} for Q ID {qid_disp} (Total reports on this MCQ: {cnt})."
 
-        submit_btn.bind(on_press=_do_submit)
+        submit_btn.bind(on_release=_do_submit)
         pop.open()
 
     def _toggle_neg(self, inst, val):
         self.neg_marking = bool(val)
 
-    def prepare_topic_quiz(self, ssid, topic_name, subject_name, back_screen="home"):
+    def prepare_topic_quiz(self, ssid, topic_name, subject_name, back_screen="home", is_daily=False):
         self.ssid = ssid
         self.topic_name = topic_name
         self.subject_name = subject_name
         self.back_screen = back_screen
+        if not is_daily and ssid:
+            try:
+                set_app_setting(
+                    "last_quiz_json",
+                    json.dumps({"ssid": int(ssid), "topic": str(topic_name or ""), "subject": str(subject_name or "")}),
+                )
+            except Exception:
+                pass
 
         conn = get_exam_conn()
         if not conn:
@@ -2015,6 +4142,10 @@ class QuizScreen(Screen):
     def _start_session(self):
         self.index = 0
         self.session_log = []
+        self.neg_marking = False
+        if hasattr(self, "neg_switch"):
+            self.neg_switch.disabled = False
+            self.neg_switch.active = False
         self.total_sec = max(len(self.questions) * SECONDS_PER_QUESTION, 60)
         self.remaining_sec = self.total_sec
         self._stop_timer()
@@ -2030,9 +4161,13 @@ class QuizScreen(Screen):
     def on_pre_enter(self):
         sync_theme()
         self.card.refresh()
-        self.q_lbl.color = THEME["text"]
-        self.neg_lbl.color = THEME["text"]
-        self.progress_lbl.color = THEME["subtext"]
+        self.q_lbl.color = ui_kit.COLORS["text"]
+        self.neg_lbl.color = ui_kit.COLORS["text"]
+        self.progress_lbl.color = ui_kit.COLORS["subtext"]
+        if hasattr(self, "b_quit"):
+            self.b_quit.set_style(ui_kit.COLORS.get("danger_soft", (0.98, 0.88, 0.88, 1)), ui_kit.COLORS["danger"])
+        if hasattr(self, "skip_btn"):
+            self.skip_btn.set_style(ui_kit.COLORS["card"], ui_kit.COLORS["text"])
 
     def _stop_timer(self):
         if self.timer_ev:
@@ -2050,7 +4185,20 @@ class QuizScreen(Screen):
         self.answered_current = False
         self._q_start_rem = max(self.remaining_sec, 0)
         q = self.questions[self.index]
-        self.progress_lbl.text = f"{self.topic_name}  |  Q {self.index + 1} / {len(self.questions)}"
+        total_q = max(len(self.questions), 1)
+        self.progress_lbl.text = f"{self.topic_name}  •  Q {self.index + 1} / {total_q}"
+        if hasattr(self, "progress_bar"):
+            self.progress_bar.value = ((self.index + 1) / total_q) * 100.0
+        if hasattr(self, "neg_switch"):
+            self.neg_switch.disabled = self.index > 0
+        if hasattr(self, "report_btn"):
+            rep_cnt = get_reported_mcq_count(q)
+            if rep_cnt > 0:
+                self.report_btn.text = f"Reported ({rep_cnt})"
+                self.report_btn.set_bg((0.35, 0.45, 0.55, 1))
+            else:
+                self.report_btn.text = "Report"
+                self.report_btn.set_style(ui_kit.COLORS.get("danger_soft", (0.98, 0.88, 0.88, 1)), ui_kit.COLORS["danger"])
         self.q_lbl.text = f"Q{self.index + 1}. {q['question_text']}"
         self.exp_lbl.text = ""
 
@@ -2058,7 +4206,7 @@ class QuizScreen(Screen):
         for k, btn in self.opt_btns.items():
             btn.text = f"{k}. {opts[k]}"
             btn.disabled = False
-            btn.set_bg((0.16, 0.42, 0.65, 1))
+            btn.set_style(ui_kit.COLORS["card"], ui_kit.COLORS["text"])
 
         self.next_btn.text = "Finish Quiz" if self.index == len(self.questions) - 1 else "Next >"
 
@@ -2069,15 +4217,19 @@ class QuizScreen(Screen):
         q = self.questions[self.index]
         correct = q["correct_answer"].strip().upper()
         is_correct = chosen == correct
+        if hasattr(self, "neg_switch"):
+            self.neg_switch.disabled = True
+        if not is_correct:
+            trigger_wrong_vibration()
 
         for k, btn in self.opt_btns.items():
             btn.disabled = True
             if k == correct:
-                btn.set_bg((0.12, 0.62, 0.3, 1))  # Green
+                btn.set_style(ui_kit.COLORS["success"], ui_kit.COLORS["white"])  # Green
             elif k == chosen and not is_correct:
-                btn.set_bg((0.8, 0.18, 0.18, 1))  # Red
+                btn.set_style(ui_kit.COLORS["danger"], ui_kit.COLORS["white"])  # Red
             else:
-                btn.set_bg((0.45, 0.45, 0.5, 0.7))
+                btn.set_style(ui_kit.COLORS["bg"], ui_kit.COLORS["subtext"])
 
         if q.get("explanation"):
             self.exp_lbl.text = f"Explanation: {q['explanation']}"
@@ -2154,7 +4306,7 @@ class QuizScreen(Screen):
 
     def quit_quiz(self, instance):
         self._stop_timer()
-        goto(self.manager, self.back_screen, "right")
+        go_back(self.manager, fallback=self.back_screen)
 
 
 QUIZ_RATING_TAGS = [
@@ -2183,6 +4335,206 @@ def _ensure_quiz_ratings_table(conn):
     conn.commit()
 
 
+def _ensure_offline_sync_tables(conn):
+    _ensure_quiz_ratings_table(conn)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(Quiz_Ratings)").fetchall()]
+    if "synced" not in cols:
+        conn.execute("ALTER TABLE Quiz_Ratings ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+    r_cols = [r[1] for r in conn.execute("PRAGMA table_info(Reported_MCQs)").fetchall()]
+    if r_cols and "synced" not in r_cols:
+        conn.execute("ALTER TABLE Reported_MCQs ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS Pending_Scores (
+            quiz_key TEXT PRIMARY KEY,
+            score REAL NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def queue_pending_score(quiz_key, score):
+    qkey = str(quiz_key or "").strip()
+    if not qkey:
+        return
+    conn = _get_reports_conn()
+    try:
+        _ensure_offline_sync_tables(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO Pending_Scores (quiz_key, score, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (qkey, round(float(score), 2)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def mark_rating_synced(topic_name):
+    t_str = str(topic_name or "").strip()
+    if not t_str:
+        return
+    conn = _get_reports_conn()
+    try:
+        _ensure_offline_sync_tables(conn)
+        conn.execute("UPDATE Quiz_Ratings SET synced = 1 WHERE topic_name = ?", (t_str,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_reported_mcq_async(q, selected_reasons, note_text, report_url="https://Happysingh.pythonanywhere.com/api/report_mcq"):
+    qkey = _question_dedup_key(q)
+    prof = get_user_profile()
+    uname = prof.get("username") or "unknown"
+    dname = prof.get("display_name") or uname or "Student"
+    reported_by = f"{dname} ({uname})" if uname != "unknown" else dname
+
+    clean_reasons = [r.strip() for r in (selected_reasons or []) if r and r.strip()]
+    clean_note = " ".join((note_text or "").strip().split())
+    payload = json.dumps({
+        "question_key": qkey,
+        "question_id": int(q.get("id") or 0) if str(q.get("id", "")).strip().isdigit() else 0,
+        "subject_name": str(q.get("subject_name") or ""),
+        "topic_name": str(q.get("topic_name") or ""),
+        "question_text": str(q.get("question_text") or ""),
+        "correct_answer": str(q.get("correct_answer") or ""),
+        "reasons": ", ".join(clean_reasons) or ("Other" if clean_note else "Wrong Answer"),
+        "note": clean_note,
+        "reported_by": reported_by,
+    }).encode("utf-8")
+
+    conn = _get_reports_conn()
+    try:
+        _ensure_offline_sync_tables(conn)
+        conn.execute("UPDATE Reported_MCQs SET synced = 0 WHERE question_key = ?", (qkey,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _worker():
+        try:
+            req = urllib.request.Request(
+                report_url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=20, context=_get_ssl_context()) as resp:
+                if resp.status in (200, 201):
+                    c2 = _get_reports_conn()
+                    try:
+                        c2.execute("UPDATE Reported_MCQs SET synced = 1 WHERE question_key = ?", (qkey,))
+                        c2.commit()
+                    finally:
+                        c2.close()
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def sync_pending_offline_data_async(score_url="https://Happysingh.pythonanywhere.com/api/score"):
+    prof = get_user_profile()
+    if not prof.get("device_id") or not prof.get("username"):
+        return
+    rate_url = score_url.replace("/api/score", "/api/rate_quiz")
+    report_url = score_url.replace("/api/score", "/api/report_mcq")
+
+    def _worker():
+        conn = _get_reports_conn()
+        try:
+            _ensure_offline_sync_tables(conn)
+            pending_scores = conn.execute("SELECT quiz_key, score FROM Pending_Scores").fetchall()
+            pending_ratings = conn.execute(
+                "SELECT quiz_key, topic_name, stars, tags FROM Quiz_Ratings WHERE synced = 0"
+            ).fetchall()
+            pending_reports = conn.execute(
+                """
+                SELECT question_key, question_id, subject_name, topic_name,
+                       question_text, correct_answer, reasons, notes_history
+                FROM Reported_MCQs WHERE synced = 0
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+        for qkey, sc in pending_scores:
+            try:
+                payload = json.dumps({
+                    "device_id": prof["device_id"],
+                    "username": prof["username"],
+                    "display_name": prof.get("display_name") or prof["username"],
+                    "quiz_key": qkey,
+                    "score": round(float(sc), 2),
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    score_url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=10, context=_get_ssl_context()) as resp:
+                    if resp.status in (200, 201):
+                        c2 = _get_reports_conn()
+                        try:
+                            c2.execute("DELETE FROM Pending_Scores WHERE quiz_key = ?", (qkey,))
+                            c2.commit()
+                        finally:
+                            c2.close()
+            except Exception:
+                break
+
+        for rkey, topic_name, stars, tags in pending_ratings:
+            try:
+                payload = json.dumps({
+                    "device_id": prof["device_id"],
+                    "username": prof["username"],
+                    "display_name": prof.get("display_name") or prof["username"],
+                    "quiz_key": topic_name or rkey,
+                    "stars": int(stars),
+                    "feedback_tag": tags or "",
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    rate_url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=20, context=_get_ssl_context()) as resp:
+                    if resp.status in (200, 201):
+                        c2 = _get_reports_conn()
+                        try:
+                            c2.execute("UPDATE Quiz_Ratings SET synced = 1 WHERE quiz_key = ?", (rkey,))
+                            c2.commit()
+                        finally:
+                            c2.close()
+            except Exception:
+                break
+
+        dname = prof.get("display_name") or prof["username"]
+        reported_by = f"{dname} ({prof['username']})"
+        for rep in pending_reports:
+            try:
+                payload = json.dumps({
+                    "question_key": rep["question_key"],
+                    "question_id": int(rep["question_id"] or 0),
+                    "subject_name": rep["subject_name"] or "",
+                    "topic_name": rep["topic_name"] or "",
+                    "question_text": rep["question_text"] or "",
+                    "correct_answer": rep["correct_answer"] or "",
+                    "reasons": rep["reasons"] or "Wrong Answer",
+                    "note": rep["notes_history"] or "",
+                    "reported_by": reported_by,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    report_url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=20, context=_get_ssl_context()) as resp:
+                    if resp.status in (200, 201):
+                        c2 = _get_reports_conn()
+                        try:
+                            c2.execute("UPDATE Reported_MCQs SET synced = 1 WHERE question_key = ?", (rep["question_key"],))
+                            c2.commit()
+                        finally:
+                            c2.close()
+            except Exception:
+                break
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def save_quiz_rating(ssid, subject_name, topic_name, stars, tags):
     s_val = int(stars)
     if s_val < 1 or s_val > 5:
@@ -2195,17 +4547,18 @@ def save_quiz_rating(ssid, subject_name, topic_name, stars, tags):
 
     conn = _get_reports_conn()
     try:
-        _ensure_quiz_ratings_table(conn)
+        _ensure_offline_sync_tables(conn)
         conn.execute(
             """
-            INSERT INTO Quiz_Ratings (quiz_key, ssid, subject_name, topic_name, stars, tags, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            INSERT INTO Quiz_Ratings (quiz_key, ssid, subject_name, topic_name, stars, tags, synced, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
             ON CONFLICT(quiz_key) DO UPDATE SET
                 ssid=excluded.ssid,
                 subject_name=excluded.subject_name,
                 topic_name=excluded.topic_name,
                 stars=excluded.stars,
                 tags=excluded.tags,
+                synced=0,
                 updated_at=CURRENT_TIMESTAMP
             """,
             (qkey, ssid_int, subj_str, topic_str, s_val, ", ".join(clean_tags)),
@@ -2215,145 +4568,459 @@ def save_quiz_rating(ssid, subject_name, topic_name, stars, tags):
         conn.close()
 
 
+class StarButton(Button):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.text = ""
+        self.background_normal = ""
+        self.background_down = ""
+        self.background_color = (0, 0, 0, 0)
+        self._filled = False
+        self.bind(pos=self._redraw, size=self._redraw)
+
+    def set_filled(self, filled):
+        self._filled = bool(filled)
+        self._redraw()
+
+    def _redraw(self, *args):
+        import math
+        from kivy.graphics import Color, Mesh
+        self.canvas.after.clear()
+        cx, cy = self.center_x, self.center_y
+        r_outer = min(self.width, self.height) * 0.42
+        r_inner = r_outer * 0.42
+        verts = [cx, cy, 0, 0]
+        for i in range(11):
+            angle = math.radians(90 + i * 36)
+            r = r_outer if i % 2 == 0 else r_inner
+            verts.extend([cx + r * math.cos(angle), cy + r * math.sin(angle), 0, 0])
+        indices = list(range(12))
+        col = (1.0, 0.80, 0.12, 1.0) if self._filled else (0.45, 0.48, 0.54, 0.85)
+        with self.canvas.after:
+            Color(*col)
+            Mesh(vertices=verts, indices=indices, mode="triangle_fan")
+
+
 # --- SCREEN 4: RESULT SCREEN ---
 class ResultScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.session_log = []
         self.topic_name = ""
-
-        wrap = BoxLayout(padding=20)
-        self.card = GlassCard(orientation="vertical", padding=24, spacing=14)
-
-        self.hdr = Label(text="[b]Quiz Completed![/b]", markup=True, font_size=26, color=THEME["text"], size_hint_y=None, height=44)
-        self.score_lbl = Label(text="", markup=True, font_size=22, color=(0.1, 0.55, 0.3, 1), size_hint_y=None, height=64)
-        self.detail_lbl = WrapLabel(text="", markup=True, font_size=16, color=THEME["text"], halign="center", size_hint_y=None)
         self.score_url = "https://Happysingh.pythonanywhere.com/api/score"
-        self.sync_lbl = WrapLabel(
-            text="", font_size=13, color=THEME["subtext"], halign="center", size_hint_y=None
+
+        root = BoxLayout(orientation="vertical")
+        self.card = root
+        self.card.refresh = lambda *a: None
+
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        content = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(14), ui_kit.METRICS["pad_screen"], dp(22)],
+            spacing=ui_kit.METRICS["gap_md"],
+            size_hint_y=None,
+        )
+        content.bind(minimum_height=content.setter("height"))
+
+        # 1. HERO SCORE CARD
+        hero = ui_kit.HeroCard(size_hint_y=None, height=dp(168))
+        badge_lbl = Label(
+            text="QUIZ COMPLETED",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["lime"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        badge_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.hdr = Label(
+            text="Quiz Completed!",
+            markup=True,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["white"],
+            halign="left",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
+            size_hint_y=None,
+            height=dp(28),
+        )
+        self.hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.score_lbl = Label(
+            text="Score: 0 / 0",
+            markup=True,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=sp(26),
+            color=ui_kit.COLORS["lime"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(42),
+        )
+        self.score_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.detail_lbl = Label(
+            text="",
+            markup=True,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            height=dp(24),
+        )
+        self.detail_lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(22))),
         )
 
+        hero.add_widget(badge_lbl)
+        hero.add_widget(self.hdr)
+        hero.add_widget(self.score_lbl)
+        hero.add_widget(self.detail_lbl)
+        content.add_widget(hero)
 
-        self.rate_btn = ModernButton(
-            text="Rate Quiz", size_hint_y=None, height=48, bg_color=(0.82, 0.48, 0.08, 1)
+        # 2. 3-COLUMN BREAKDOWN (Right | Wrong | Skipped)
+        stat_grid = GridLayout(cols=3, spacing=dp(8), size_hint_y=None, height=dp(78))
+        self.stat_right, t_r = self._mini_stat("Correct", "0", ui_kit.COLORS["success"])
+        self.stat_wrong, t_w = self._mini_stat("Wrong", "0", ui_kit.COLORS["danger"])
+        self.stat_skip, t_s = self._mini_stat("Skipped", "0", ui_kit.COLORS["muted"])
+        stat_grid.add_widget(t_r)
+        stat_grid.add_widget(t_w)
+        stat_grid.add_widget(t_s)
+        content.add_widget(stat_grid)
+
+        # 3. FAIR MODE / LEADERBOARD STATUS CARD
+        fair_card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            padding=[dp(14), dp(10), dp(14), dp(10)],
+            spacing=dp(12),
+            size_hint_y=None,
+            height=dp(72),
         )
-        self.rate_btn.bind(on_press=self.open_rate_popup)
-
-        b_rev = ModernButton(text="Review All Answers", size_hint_y=None, height=54, bg_color=(0.12, 0.45, 0.78, 1))
-        b_rev.bind(on_press=self.open_review)
-
-        b_perf = ModernButton(text="View Subject Accuracy", size_hint_y=None, height=50, bg_color=(0.12, 0.58, 0.42, 1))
-        b_perf.bind(on_press=lambda x: goto(self.manager, "performance", "left"))
-
-        b_home = ModernButton(text="Back to Home", size_hint_y=None, height=50, bg_color=(0.42, 0.44, 0.5, 1))
-        b_home.bind(on_press=lambda x: goto(self.manager, "home", "right"))
-        
-        self.save_note_lbl = WrapLabel(
-            text="", font_size=13, color=(0.14, 0.52, 0.38, 1), halign="center", size_hint_y=None
+        fair_card.add_widget(
+            ui_kit.IconBadge(
+                icon="trophy",
+                bg_color=ui_kit.COLORS["warning_soft"],
+                icon_color=ui_kit.COLORS["warning"],
+                badge_size=dp(40),
+            )
         )
-        self.b_save_notes = ModernButton(text="Save Notes", size_hint_y=None, height=50, bg_color=(0.15, 0.52, 0.56, 1))
-        self.b_save_notes.bind(on_press=self.save_current_quiz_notes)
+        fair_txt = BoxLayout(orientation="vertical", spacing=dp(2))
+        self.fair_title = Label(
+            text="Fair Mode & Leaderboard",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            size_hint_y=None,
+            height=dp(20),
+        )
+        self.fair_title.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.sync_lbl = Label(
+            text="Checking attempt status...",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            height=dp(28),
+        )
+        self.sync_lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(22))),
+        )
+        fair_txt.add_widget(self.fair_title)
+        fair_txt.add_widget(self.sync_lbl)
+        fair_card.add_widget(fair_txt)
+        content.add_widget(fair_card)
 
-        for w in (self.hdr, self.score_lbl, self.detail_lbl, self.sync_lbl, self.save_note_lbl, self.b_save_notes, self.rate_btn, b_rev, b_perf, b_home):
-            self.card.add_widget(w)
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
-       
+        # 4. SAVE NOTES (MCQ) + RATE QUIZ
+        self.save_note_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["success"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=0,
+        )
+        self.save_note_lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", 0 if not w.text else max(val[1] + dp(4), dp(20))),
+            text=lambda w, val: setattr(w, "height", 0 if not val else max(w.texture_size[1] + dp(4), dp(20))),
+        )
+        content.add_widget(self.save_note_lbl)
 
+        self.b_save_notes = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["blue_soft"],
+            fg_rgba=ui_kit.COLORS["blue_dark"],
+            text="Save Notes (MCQ)",
+            size_hint_y=None,
+            height=dp(48),
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(16),
+        )
+        self.b_save_notes.bind(on_release=self.save_current_quiz_notes)
+        content.add_widget(self.b_save_notes)
 
+        self.rate_btn = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["warning_soft"],
+            fg_rgba=ui_kit.COLORS["warning"],
+            text="Rate Quiz",
+            size_hint_y=None,
+            height=dp(46),
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(16),
+        )
+        self.rate_btn.bind(on_release=self.open_rate_popup)
+        content.add_widget(self.rate_btn)
+
+        # 5. REVIEW & NAVIGATION
+        b_rev = ui_kit.PillButton(text="Review All Answers", height=dp(48))
+        b_rev.bind(on_release=self.open_review)
+        content.add_widget(b_rev)
+
+        nav_row = GridLayout(cols=2, spacing=dp(10), size_hint_y=None, height=dp(46))
+        self.b_perf = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["lime_soft"],
+            fg_rgba=ui_kit.COLORS["lime_dark"],
+            text="Subject Accuracy",
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(16),
+        )
+        self.b_perf.bind(on_release=lambda x: goto(self.manager, "performance", "left"))
+
+        self.b_home = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["card"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Back to Home",
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(16),
+        )
+        self.b_home.bind(on_release=lambda x: goto(self.manager, "home", "right"))
+        nav_row.add_widget(self.b_perf)
+        nav_row.add_widget(self.b_home)
+        content.add_widget(nav_row)
+
+        scroll.add_widget(content)
+        root.add_widget(scroll)
+        self.add_widget(root)
+
+    def _mini_stat(self, label, val, accent):
+        card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=[dp(8), dp(10), dp(8), dp(10)],
+            spacing=dp(2),
+            size_hint_y=None,
+            height=dp(78),
+        )
+        v_lbl = Label(
+            text=val,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=accent,
+            halign="center",
+            valign="middle",
+        )
+        t_lbl = Label(
+            text=label,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        card.add_widget(v_lbl)
+        card.add_widget(t_lbl)
+        return v_lbl, card
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.hdr.color = THEME["text"]
-        self.detail_lbl.color = THEME["text"]
 
     def open_rate_popup(self, instance=None):
-        from kivy.uix.boxlayout import BoxLayout
-        from kivy.uix.togglebutton import ToggleButton
-        from kivy.uix.label import Label
-        from kivy.uix.popup import Popup
+        sync_theme()
+        Popup = ui_kit.SafePopup
 
-        box = BoxLayout(orientation="vertical", padding=14, spacing=10)
-        title_topic = self.topic_name or "This Quiz"
-        box.add_widget(
-            Label(
-                text=f"[b]{title_topic}[/b]",
-                markup=True, size_hint_y=None, height=26, font_size=15, color=(1, 1, 1, 1)
-            )
+        card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=dp(16),
+            spacing=dp(10),
+            radius=dp(18),
         )
+        title_topic = self.topic_name or "This Quiz"
+        hdr = Label(
+            text="Rate This Quiz",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
+        )
+        hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        sub = Label(
+            text=title_topic,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="center",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
+            size_hint_y=None,
+            height=dp(20),
+        )
+        sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(hdr)
+        card.add_widget(sub)
 
         star_status = Label(
             text="Tap a score: 1 to 5",
-            size_hint_y=None, height=22, font_size=13, bold=True, color=(1, 0.82, 0.25, 1)
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["blue"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
         )
-        box.add_widget(star_status)
+        star_status.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(star_status)
 
         star_btns = {}
         selected_stars = {"val": 0}
-        star_row = BoxLayout(spacing=8, size_hint_y=None, height=46)
+        star_row = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(50))
+        star_labels = {1: "Poor", 2: "Fair", 3: "Good", 4: "Very Good", 5: "Excellent"}
 
         def _pick_stars(n):
             selected_stars["val"] = n
-            star_status.text = f"Score: {n} / 5"
+            star_status.text = f"{n} / 5 — {star_labels.get(n, '')}"
             for idx, sb in star_btns.items():
-                sb.state = "down" if idx <= n else "normal"
+                sb.set_filled(idx <= n)
 
         for i in range(1, 6):
-            sb = ToggleButton(text=str(i), font_size=16, bold=True, size_hint_y=None, height=44)
+            sb = StarButton(size_hint_y=None, height=dp(48))
             sb.bind(on_press=lambda inst, val=i: _pick_stars(val))
             star_btns[i] = sb
             star_row.add_widget(sb)
-        box.add_widget(star_row)
+        card.add_widget(star_row)
 
-        box.add_widget(
-            Label(
-                text="Optional tags:",
-                size_hint_y=None, height=22, font_size=13, color=(0.85, 0.9, 0.95, 1)
-            )
+        opt_lbl = Label(
+            text="Optional tags:",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
         )
+        opt_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(opt_lbl)
 
-        tag_toggles = {}
-        t_row1 = BoxLayout(spacing=8, size_hint_y=None, height=44)
-        t_row2 = BoxLayout(spacing=8, size_hint_y=None, height=44)
+        selected_tags = set()
+        tag_chips = {}
+        t_row1 = BoxLayout(spacing=dp(8), size_hint_y=None, height=dp(42))
+        t_row2 = BoxLayout(spacing=dp(8), size_hint_y=None, height=dp(42))
 
-        def _on_tag_press(inst, tname):
-            if inst.state != "down":
-                return
-            if tname == "Too Easy" and "Too Tough" in tag_toggles:
-                tag_toggles["Too Tough"].state = "normal"
-            elif tname == "Too Tough" and "Too Easy" in tag_toggles:
-                tag_toggles["Too Easy"].state = "normal"
+        def _refresh_tag_styles():
+            for name, chip in tag_chips.items():
+                if name in selected_tags:
+                    chip.set_style(ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"])
+                else:
+                    chip.set_style(ui_kit.COLORS["bg"], ui_kit.COLORS["text"])
+
+        def _on_tag_press(tname):
+            if tname in selected_tags:
+                selected_tags.remove(tname)
+            else:
+                selected_tags.add(tname)
+                if tname == "Too Easy":
+                    selected_tags.discard("Too Tough")
+                elif tname == "Too Tough":
+                    selected_tags.discard("Too Easy")
+            _refresh_tag_styles()
 
         for idx, tname in enumerate(QUIZ_RATING_TAGS):
-            tb = ToggleButton(text=tname, font_size=12, size_hint_y=None, height=42)
-            tb.bind(on_press=lambda inst, name=tname: _on_tag_press(inst, name))
-            tag_toggles[tname] = tb
+            chip = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["bg"],
+                fg_rgba=ui_kit.COLORS["text"],
+                text=tname,
+                font_size=ui_kit.METRICS["font_tiny"],
+                radius=dp(12),
+            )
+            chip.bind(on_release=lambda inst, name=tname: _on_tag_press(name))
+            tag_chips[tname] = chip
             if idx < 2:
-                t_row1.add_widget(tb)
+                t_row1.add_widget(chip)
             else:
-                t_row2.add_widget(tb)
-        box.add_widget(t_row1)
-        box.add_widget(t_row2)
+                t_row2.add_widget(chip)
 
-        msg_lbl = Label(text="", size_hint_y=None, height=22, font_size=12, color=(1, 0.85, 0.3, 1))
-        box.add_widget(msg_lbl)
+        card.add_widget(t_row1)
+        card.add_widget(t_row2)
 
-        act_row = BoxLayout(size_hint_y=None, height=44, spacing=8)
-        skip_btn = ModernButton(text="Skip", bg_color=(0.35, 0.35, 0.4, 1))
-        save_btn = ModernButton(text="Submit", bg_color=(0.12, 0.58, 0.35, 1))
+        msg_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["danger"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
+        )
+        msg_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(msg_lbl)
+
+        act_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        skip_btn = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Skip",
+            size_hint_x=0.38,
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(14),
+        )
+        save_btn = ui_kit.PillButton(
+            text="Submit",
+            size_hint_x=0.62,
+            height=dp(44),
+        )
         act_row.add_widget(skip_btn)
         act_row.add_widget(save_btn)
-        box.add_widget(act_row)
+        card.add_widget(act_row)
 
-        pop = Popup(title="Rate Quiz", content=box, size_hint=(0.92, 0.68))
-        skip_btn.bind(on_press=pop.dismiss)
+        pop = Popup(
+            title="",
+            separator_height=0,
+            background="",
+            background_color=(0, 0, 0, 0),
+            content=card,
+            size_hint=(0.92, None),
+            height=dp(396),
+            auto_dismiss=True,
+        )
+        skip_btn.bind(on_release=pop.dismiss)
 
         def _do_save(btn_inst):
             if selected_stars["val"] < 1:
                 msg_lbl.text = "Pick 1 to 5 first (or tap Skip)."
                 return
-            chosen_tags = [t for t, tb in tag_toggles.items() if tb.state == "down"]
+            chosen_tags = [t for t in QUIZ_RATING_TAGS if t in selected_tags]
             save_quiz_rating(
                 ssid=getattr(self, "ssid", 0),
                 subject_name=getattr(self, "subject_name", ""),
@@ -2361,19 +5028,37 @@ class ResultScreen(Screen):
                 stars=selected_stars["val"],
                 tags=chosen_tags,
             )
+            self._sync_rating_async(
+                getattr(self, "topic_name", ""),
+                selected_stars["val"],
+                ", ".join(chosen_tags),
+            )
             if hasattr(self, "rate_btn"):
                 tag_suffix = f" · {', '.join(chosen_tags)}" if chosen_tags else ""
                 self.rate_btn.text = f"Rated {selected_stars['val']}/5{tag_suffix}"
-                self.rate_btn.set_bg((0.18, 0.55, 0.35, 1))
+                if hasattr(self.rate_btn, "set_bg"):
+                    self.rate_btn.set_bg((0.18, 0.55, 0.35, 1))
+                elif hasattr(self.rate_btn, "set_style"):
+                    self.rate_btn.set_style(ui_kit.COLORS["lime_soft"], ui_kit.COLORS["lime_dark"])
             pop.dismiss()
 
-        save_btn.bind(on_press=_do_save)
+        save_btn.bind(on_release=_do_save)
         pop.open()
 
     def show_results(self, topic_name, session_log, neg_marking, time_used, subject_name="General", questions_data=None, ssid=0):
         if hasattr(self, "rate_btn"):
             self.rate_btn.text = "Rate Quiz"
-            self.rate_btn.set_bg((0.82, 0.48, 0.08, 1))
+            self.rate_btn.set_style(ui_kit.COLORS["warning_soft"], ui_kit.COLORS["warning"])
+        if hasattr(self, "b_save_notes"):
+            self.b_save_notes.set_style(ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"])
+        if hasattr(self, "b_perf"):
+            self.b_perf.set_style(ui_kit.COLORS["lime_soft"], ui_kit.COLORS["lime_dark"])
+        if hasattr(self, "b_home"):
+            self.b_home.set_style(ui_kit.COLORS["card"], ui_kit.COLORS["text"])
+        if hasattr(self, "fair_title"):
+            self.fair_title.color = ui_kit.COLORS["text"]
+        if hasattr(self, "sync_lbl"):
+            self.sync_lbl.color = ui_kit.COLORS["subtext"]
         self.topic_name = topic_name
         self.session_log = session_log
         self.subject_name = subject_name or "General"
@@ -2393,13 +5078,15 @@ class ResultScreen(Screen):
         mins, secs = divmod(time_used, 60)
 
         self.hdr.text = f"[b]{topic_name}[/b]"
-        self.score_lbl.text = f"[b]Score: {final_score:.2f} / {total}[/b]"
-        neg_txt = f"Negative Marking (-{NEG_MARK_PENALTY}): -{penalty:.2f}" if neg_marking else "Negative Marking: OFF"
-        self.detail_lbl.text = (
-            f"Correct: [b]{right}[/b]   |   Wrong: [b]{wrong}[/b]   |   Skipped: [b]{unatt}[/b]\n"
-            f"Accuracy: [b]{acc:.1f}%[/b]   |   Time: [b]{mins:02d}:{secs:02d}[/b]\n"
-            f"{neg_txt}"
-        )
+        self.score_lbl.text = f"[b]{final_score:.2f} / {total}[/b]"
+        neg_txt = f"Neg (-{NEG_MARK_PENALTY}): -{penalty:.2f}" if neg_marking else "Neg Marking: OFF"
+        self.detail_lbl.text = f"Accuracy: [b]{acc:.1f}%[/b]  •  Time: [b]{mins:02d}:{secs:02d}[/b]  •  {neg_txt}"
+
+        if hasattr(self, "stat_right"):
+            self.stat_right.text = str(right)
+            self.stat_wrong.text = str(wrong)
+            self.stat_skip.text = str(unatt)
+
         self._submit_score_async(topic_name, final_score)
 
     def save_current_quiz_notes(self, instance):
@@ -2422,24 +5109,67 @@ class ResultScreen(Screen):
         self.b_save_notes.text = "Saved to Notes"
 
     def _show_premium_notes_popup(self, note_key):
-        box = BoxLayout(orientation="vertical", padding=16, spacing=12)
-        msg = (
-            f"[b]Unlock Chapter Notes (₹{NOTES_CHAPTER_PRICE_INR})[/b]\n"
-            f"Save all {len(self.questions_data)} MCQs of '{self.topic_name}' inside your Saved Notes Vault."
+        sync_theme()
+        card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=dp(18),
+            spacing=dp(10),
+            radius=dp(18),
         )
-        box.add_widget(
-            WrapLabel(
-                text=msg,
-                markup=True,
-                halign="center",
-                size_hint_y=None,
-            )
+        badge = ui_kit.IconBadge(
+            icon=ui_kit.ICONS.get("book", "PRO"),
+            bg_color=ui_kit.COLORS["blue_soft"],
+            icon_color=ui_kit.COLORS["blue_dark"],
+            size=(dp(44), dp(44)),
+            pos_hint={"center_x": 0.5},
         )
-        close_btn = ModernButton(text="Close", size_hint_y=None, height=44, bg_color=(0.36, 0.45, 0.52, 1))
-        box.add_widget(close_btn)
-        pop = Popup(title="Premium Chapter Notes", content=box, size_hint=(0.86, 0.42))
-        close_btn.bind(on_press=pop.dismiss)
+        hdr = Label(
+            text=f"Unlock Chapter Notes (₹{NOTES_CHAPTER_PRICE_INR})",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(28),
+        )
+        hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        body = Label(
+            text=f"Save all {len(self.questions_data)} MCQs of '{self.topic_name}' inside your Saved Notes Vault.",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            halign="center",
+            valign="top",
+            size_hint_y=None,
+        )
+        body.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(44))),
+        )
+
+        close_btn = ui_kit.PillButton(
+            text="Close",
+            size_hint_y=None,
+            height=dp(44),
+        )
+        for w in (badge, hdr, body, close_btn):
+            card.add_widget(w)
+
+        pop = Popup(
+            title="",
+            separator_height=0,
+            background="",
+            background_color=(0, 0, 0, 0),
+            content=card,
+            size_hint=(0.88, None),
+            height=dp(248),
+            auto_dismiss=True,
+        )
+        close_btn.bind(on_release=pop.dismiss)
         pop.open()
+
     def open_review(self, instance):
         rev = self.manager.get_screen("review")
         rev.load_review(self.topic_name, self.session_log)
@@ -2472,12 +5202,49 @@ class ResultScreen(Screen):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=8) as resp:
+                with urllib.request.urlopen(req, timeout=8, context=_get_ssl_context()) as resp:
                     ok = resp.status in (200, 201)
-                msg = "Score synced to leaderboard!" if ok else "Leaderboard server returned an error."
+                    body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if ok and body.get("counted") is False:
+                    msg = "Practice attempt — 1st score already on leaderboard."
+                elif ok:
+                    msg = "Score synced to leaderboard!"
+                else:
+                    msg = "Leaderboard server returned an error."
             except Exception as e:
-                msg = f"Offline / score queued locally ({e})."
+                queue_pending_score(quiz_key, final_score)
+                msg = "Offline — score queued and will sync automatically."
             Clock.schedule_once(lambda dt: setattr(self.sync_lbl, "text", msg), 0)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _sync_rating_async(self, quiz_key, stars, feedback_tag):
+        prof = get_user_profile()
+        if not prof.get("device_id") or not quiz_key:
+            return
+        rate_url = self.score_url.replace("/api/score", "/api/rate_quiz")
+        payload = json.dumps({
+            "device_id": prof["device_id"],
+            "username": prof.get("username") or "unknown",
+            "display_name": prof.get("display_name") or prof.get("username") or "Student",
+            "quiz_key": quiz_key,
+            "stars": int(stars),
+            "feedback_tag": feedback_tag,
+        }).encode("utf-8")
+
+        def _worker():
+            try:
+                req = urllib.request.Request(
+                    rate_url,
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=20, context=_get_ssl_context()) as resp:
+                    if resp.status in (200, 201):
+                        mark_rating_synced(quiz_key)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
                       
@@ -2487,158 +5254,485 @@ class ResultScreen(Screen):
 
 # --- SCREEN 5: REVIEW ALL ANSWERS ---
 class ReviewScreen(Screen):
+    """Modern ui_kit Post-Quiz Answer Review (Light & Dark Mode ready)."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.session_log = []
         self.current_filter = "all"
 
-        wrap = BoxLayout(padding=14)
-        self.card = GlassCard(orientation="vertical", padding=14, spacing=10)
-        bar, self.head = make_header("Review Answers", lambda x: goto(self.manager, "result", "right"))
-        self.card.add_widget(bar)
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
 
-        # Filter Tabs: All | Wrong Only | Unattempted
-        tabs = BoxLayout(size_hint_y=None, height=42, spacing=8)
-        self.t_all = ModernButton(text="All", bg_color=(0.12, 0.45, 0.78, 1))
-        self.t_wrong = ModernButton(text="Wrong Only", bg_color=(0.45, 0.45, 0.5, 1))
-        self.t_unatt = ModernButton(text="Skipped", bg_color=(0.45, 0.45, 0.5, 1))
-        self.t_all.bind(on_press=lambda x: self.apply_filter("all"))
-        self.t_wrong.bind(on_press=lambda x: self.apply_filter("wrong"))
-        self.t_unatt.bind(on_press=lambda x: self.apply_filter("unattempted"))
+        # Top Bar
+        bar = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=lambda x: goto(self.manager, "result", "right"))
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.head = Label(
+            text="Review Answers",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.sub_head = Label(
+            text="Filter by All, Wrong, or Skipped",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.sub_head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        title_col.add_widget(self.head)
+        title_col.add_widget(self.sub_head)
+        bar.add_widget(back_btn)
+        bar.add_widget(title_col)
+        root.add_widget(bar)
+
+        # Filter Tabs
+        tabs = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+        self.t_all = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["hero_bg"],
+            fg_rgba=ui_kit.COLORS["white"],
+            text="All",
+            font_size=ui_kit.METRICS["font_sub"],
+        )
+        self.t_wrong = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["card"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Wrong",
+            font_size=ui_kit.METRICS["font_sub"],
+        )
+        self.t_unatt = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["card"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Skipped",
+            font_size=ui_kit.METRICS["font_sub"],
+        )
+        self.t_all.bind(on_release=lambda x: self.apply_filter("all"))
+        self.t_wrong.bind(on_release=lambda x: self.apply_filter("wrong"))
+        self.t_unatt.bind(on_release=lambda x: self.apply_filter("unattempted"))
         tabs.add_widget(self.t_all)
         tabs.add_widget(self.t_wrong)
         tabs.add_widget(self.t_unatt)
-        self.card.add_widget(tabs)
+        root.add_widget(tabs)
 
-        scroll = ScrollView()
-        self.list_box = BoxLayout(orientation="vertical", spacing=12, size_hint_y=None)
+        # Scrollable Review List
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.list_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(12),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(14)],
+        )
         self.list_box.bind(minimum_height=self.list_box.setter("height"))
         scroll.add_widget(self.list_box)
-        self.card.add_widget(scroll)
+        root.add_widget(scroll)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
+
+    def _wrap_lbl(self, text, font_size=None, bold=False, color=None):
+        lbl = Label(
+            text=text,
+            font_name=ui_kit.FONT_BOLD if bold else ui_kit.FONT_REGULAR,
+            font_size=font_size or ui_kit.METRICS["font_sub"],
+            color=color or ui_kit.COLORS["text"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+        )
+        lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(22))),
+        )
+        return lbl
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.head.color = THEME["text"]
+        self.head.color = ui_kit.COLORS["text"]
+        self.sub_head.color = ui_kit.COLORS["subtext"]
 
     def load_review(self, topic_name, session_log):
-        self.head.text = f"[b]Review: {topic_name}[/b]"
-        self.session_log = session_log
+        self.head.text = f"Review: {topic_name}"
+        self.session_log = session_log or []
+        wrong_cnt = sum(1 for x in self.session_log if x.get("status") == "wrong")
+        skip_cnt = sum(1 for x in self.session_log if x.get("status") == "unattempted")
+        self.sub_head.text = f"{len(self.session_log)} Total  •  {wrong_cnt} Wrong  •  {skip_cnt} Skipped"
         self.apply_filter("all")
 
     def apply_filter(self, flt):
         self.current_filter = flt
-        self.t_all.set_bg((0.12, 0.45, 0.78, 1) if flt == "all" else (0.45, 0.45, 0.5, 1))
-        self.t_wrong.set_bg((0.78, 0.18, 0.2, 1) if flt == "wrong" else (0.45, 0.45, 0.5, 1))
-        self.t_unatt.set_bg((0.8, 0.48, 0.1, 1) if flt == "unattempted" else (0.45, 0.45, 0.5, 1))
+        amber = ui_kit.COLORS.get("warning", (0.85, 0.52, 0.1, 1))
+        idle_bg = ui_kit.COLORS["card"]
+        idle_fg = ui_kit.COLORS["text"]
+
+        self.t_all.set_style(
+            ui_kit.COLORS["hero_bg"] if flt == "all" else idle_bg,
+            ui_kit.COLORS["white"] if flt == "all" else idle_fg,
+        )
+        self.t_wrong.set_style(
+            ui_kit.COLORS["danger"] if flt == "wrong" else idle_bg,
+            ui_kit.COLORS["white"] if flt == "wrong" else idle_fg,
+        )
+        self.t_unatt.set_style(
+            amber if flt == "unattempted" else idle_bg,
+            ui_kit.COLORS["white"] if flt == "unattempted" else idle_fg,
+        )
 
         self.list_box.clear_widgets()
-        items = [x for x in self.session_log if flt == "all" or x["status"] == flt]
+        items = [x for x in self.session_log if flt == "all" or x.get("status") == flt]
+
         if not items:
-            self.list_box.add_widget(WrapLabel(text="No questions in this filter.", color=THEME["text"], size_hint_y=None))
+            empty = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                height=dp(96),
+                padding=dp(16),
+                radius=dp(16),
+            )
+            empty.add_widget(
+                self._wrap_lbl(
+                    "No questions in this filter.",
+                    font_size=ui_kit.METRICS["font_sub"],
+                    color=ui_kit.COLORS["subtext"],
+                )
+            )
+            self.list_box.add_widget(empty)
             return
 
         for idx, item in enumerate(items, 1):
             q = item["question"]
-            box = BoxLayout(orientation="vertical", padding=10, spacing=6, size_hint_y=None)
-            box.bind(minimum_height=box.setter("height"))
-            with box.canvas.before:
-                Color(0.5, 0.5, 0.5, 0.12)
-                r = RoundedRectangle(pos=box.pos, size=box.size, radius=[10])
-            box.bind(pos=lambda inst, val, rect=r: setattr(rect, "pos", val),
-                     size=lambda inst, val, rect=r: setattr(rect, "size", val))
+            opts = {
+                "A": q.get("option_a", ""),
+                "B": q.get("option_b", ""),
+                "C": q.get("option_c", ""),
+                "D": q.get("option_d", ""),
+            }
+            corr = item.get("correct", "")
+            chosen = item.get("chosen", "")
+            status = item.get("status", "correct")
 
-            opts = {"A": q["option_a"], "B": q["option_b"], "C": q["option_c"], "D": q["option_d"]}
-            corr = item["correct"]
-            chosen = item["chosen"]
+            if status == "wrong":
+                st_txt, st_col = "WRONG", ui_kit.COLORS["danger"]
+            elif status == "unattempted":
+                st_txt, st_col = "SKIPPED", amber
+            else:
+                st_txt, st_col = "CORRECT", ui_kit.COLORS["success"]
 
-            box.add_widget(WrapLabel(text=f"[b]{idx}. {q['question_text']}[/b]", markup=True, color=THEME["text"], size_hint_y=None))
-            box.add_widget(WrapLabel(
-                text=f"Correct Answer: [b]{corr}. {opts.get(corr, '')}[/b]",
-                markup=True, color=(0.1, 0.58, 0.28, 1), size_hint_y=None
-            ))
-            if item["status"] == "wrong":
-                box.add_widget(WrapLabel(
-                    text=f"Your Answer: [b]{chosen}. {opts.get(chosen, '')}[/b]",
-                    markup=True, color=(0.8, 0.18, 0.18, 1), size_hint_y=None
-                ))
-            elif item["status"] == "unattempted":
-                box.add_widget(WrapLabel(text="Your Answer: [b]Skipped[/b]", markup=True, color=(0.8, 0.48, 0.1, 1), size_hint_y=None))
+            card = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                padding=dp(14),
+                spacing=dp(6),
+                radius=dp(16),
+            )
+            card.bind(minimum_height=card.setter("height"))
+
+            card.add_widget(
+                self._wrap_lbl(
+                    f"Q{idx}  •  {st_txt}",
+                    font_size=ui_kit.METRICS["font_tiny"],
+                    bold=True,
+                    color=st_col,
+                )
+            )
+            card.add_widget(
+                self._wrap_lbl(
+                    str(q.get("question_text", "")),
+                    font_size=ui_kit.METRICS["font_h3"],
+                    bold=True,
+                    color=ui_kit.COLORS["text"],
+                )
+            )
+            card.add_widget(
+                self._wrap_lbl(
+                    f"Correct Answer: {corr}. {opts.get(corr, '')}",
+                    font_size=ui_kit.METRICS["font_sub"],
+                    bold=True,
+                    color=ui_kit.COLORS["success"],
+                )
+            )
+
+            if status == "wrong":
+                card.add_widget(
+                    self._wrap_lbl(
+                        f"Your Answer: {chosen}. {opts.get(chosen, '')}",
+                        font_size=ui_kit.METRICS["font_sub"],
+                        bold=True,
+                        color=ui_kit.COLORS["danger"],
+                    )
+                )
+            elif status == "unattempted":
+                card.add_widget(
+                    self._wrap_lbl(
+                        "Your Answer: Skipped",
+                        font_size=ui_kit.METRICS["font_sub"],
+                        bold=True,
+                        color=amber,
+                    )
+                )
 
             if q.get("explanation"):
-                box.add_widget(WrapLabel(text=f"Explanation: {q['explanation']}", color=THEME["subtext"], font_size=13, size_hint_y=None))
-            self.list_box.add_widget(box)
+                card.add_widget(
+                    self._wrap_lbl(
+                        f"Explanation: {q['explanation']}",
+                        font_size=ui_kit.METRICS["font_tiny"],
+                        color=ui_kit.COLORS["subtext"],
+                    )
+                )
 
+            self.list_box.add_widget(card)
 
 # --- SCREEN 6: MY MISTAKES ---
 class MistakesScreen(Screen):
+    """Modern ui_kit My Mistakes Vault (Light & Dark Mode ready)."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        wrap = BoxLayout(padding=16)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
-        bar, self.head = make_header("My Mistakes", lambda x: goto(self.manager, "home", "right"))
-        self.card.add_widget(bar)
 
-        self.all_btn = ModernButton(text="Practice All Mistakes", size_hint_y=None, height=52, bg_color=(0.78, 0.18, 0.2, 1))
-        self.all_btn.bind(on_press=lambda x: self.start_mistakes_quiz(None))
-        self.card.add_widget(self.all_btn)
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
 
-        scroll = ScrollView()
-        self.list_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
+        # Top Bar
+        top_bar = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.head = Label(
+            text="My Mistakes",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.sub_head = Label(
+            text="Review & master missed MCQs",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.sub_head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        title_col.add_widget(self.head)
+        title_col.add_widget(self.sub_head)
+        top_bar.add_widget(back_btn)
+        top_bar.add_widget(title_col)
+        root.add_widget(top_bar)
+
+        # Practice All CTA
+        self.all_btn = ui_kit.PillButton(
+            text="Practice All Mistakes (0 MCQs)",
+            size_hint_y=None,
+            height=dp(48),
+        )
+        self.all_btn.bind(on_release=lambda x: self.start_mistakes_quiz(None))
+        root.add_widget(self.all_btn)
+
+        # Scrollable Mistakes List
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.list_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(14)],
+        )
         self.list_box.bind(minimum_height=self.list_box.setter("height"))
         scroll.add_widget(self.list_box)
-        self.card.add_widget(scroll)
+        root.add_widget(scroll)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.head.color = THEME["text"]
+        self.head.color = ui_kit.COLORS["text"]
+        self.sub_head.color = ui_kit.COLORS["subtext"]
         self.load_mistakes()
 
     def load_mistakes(self):
         self.list_box.clear_widgets()
-        conn = sqlite3.connect(USER_DB_PATH)
-        rows = conn.execute(
-            "SELECT subsubcat_id, subject_name, topic_name, COUNT(*) AS cnt "
-            "FROM User_Mistakes GROUP BY subsubcat_id, topic_name ORDER BY cnt DESC"
-        ).fetchall()
-        conn.close()
+        rows = []
+        if os.path.exists(USER_DB_PATH):
+            conn = sqlite3.connect(USER_DB_PATH)
+            try:
+                rows = conn.execute(
+                    "SELECT subsubcat_id, subject_name, topic_name, COUNT(*) AS cnt "
+                    "FROM User_Mistakes GROUP BY subsubcat_id, topic_name ORDER BY cnt DESC"
+                ).fetchall()
+            except Exception as e:
+                print(f"[MistakesScreen] Load error: {e}")
+            finally:
+                conn.close()
 
         total = sum(r[3] for r in rows)
+        self.sub_head.text = f"{total} missed MCQ{'s' if total != 1 else ''} across {len(rows)} topic{'s' if len(rows) != 1 else ''}"
         self.all_btn.text = f"Practice All Mistakes ({total} MCQs)"
         self.all_btn.disabled = total == 0
 
         if not rows:
-            self.list_box.add_widget(WrapLabel(
-                text="Zero mistakes! Any question you miss in a quiz will appear here until you master it.",
-                color=THEME["text"], size_hint_y=None
-            ))
+            empty = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                height=dp(140),
+                padding=dp(18),
+                spacing=dp(8),
+                radius=dp(16),
+            )
+            badge = ui_kit.IconBadge(
+                icon=ui_kit.ICONS.get("check", "OK"),
+                bg_color=ui_kit.COLORS["success_soft"],
+                icon_color=ui_kit.COLORS["success"],
+                size=(dp(44), dp(44)),
+                pos_hint={"center_x": 0.5},
+            )
+            e_t = Label(
+                text="Zero Mistakes!",
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="center",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(24),
+            )
+            e_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+            e_s = Label(
+                text="Any question you miss in a quiz will appear here until you master it.",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
+                halign="center",
+                valign="top",
+            )
+            e_s.bind(size=lambda w, s: setattr(w, "text_size", s))
+            empty.add_widget(badge)
+            empty.add_widget(e_t)
+            empty.add_widget(e_s)
+            self.list_box.add_widget(empty)
             return
 
         for ssid, subj, tname, cnt in rows:
-            btn = ModernButton(
-                text=f"{tname} ({subj}) — {cnt} Wrong",
-                size_hint_y=None, height=52, bg_color=(0.72, 0.32, 0.18, 1)
+            card = ui_kit.ElevatedCard(
+                orientation="horizontal",
+                size_hint_y=None,
+                height=dp(78),
+                padding=[dp(12), dp(10), dp(12), dp(10)],
+                spacing=dp(12),
+                radius=dp(16),
             )
-            btn.bind(on_press=lambda x, s=ssid, tn=tname: self.start_mistakes_quiz(s, tn))
-            self.list_box.add_widget(btn)
+            badge = ui_kit.IconBadge(
+                icon=ui_kit.ICONS.get("warning", "!"),
+                bg_color=ui_kit.COLORS["danger_soft"],
+                icon_color=ui_kit.COLORS["danger"],
+                size=(dp(44), dp(44)),
+            )
+            txt_col = BoxLayout(orientation="vertical", spacing=dp(2))
+            t_lbl = Label(
+                text=str(tname or "Topic"),
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="left",
+                valign="bottom",
+                shorten=True,
+                shorten_from="right",
+            )
+            t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            s_lbl = Label(
+                text=f"{subj or 'Subject'}  •  {cnt} Wrong",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["danger"],
+                halign="left",
+                valign="top",
+                shorten=True,
+                shorten_from="right",
+            )
+            s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            txt_col.add_widget(t_lbl)
+            txt_col.add_widget(s_lbl)
+
+            p_btn = ui_kit.PillButton(
+                text="Practice",
+                size_hint_x=None,
+                width=dp(120),
+                height=dp(38),
+            )
+            p_btn.bind(on_release=lambda x, s=ssid, tn=tname: self.start_mistakes_quiz(s, tn))
+
+            card.add_widget(badge)
+            card.add_widget(txt_col)
+            card.add_widget(p_btn)
+            self.list_box.add_widget(card)
 
     def start_mistakes_quiz(self, ssid=None, title="All Mistakes"):
         uconn = sqlite3.connect(USER_DB_PATH)
-        if ssid is None:
-            mrows = uconn.execute("SELECT question_id, subject_name, topic_name FROM User_Mistakes ORDER BY timestamp DESC").fetchall()
-        else:
-            mrows = uconn.execute(
-                "SELECT question_id, subject_name, topic_name FROM User_Mistakes WHERE subsubcat_id=? ORDER BY timestamp DESC",
-                (ssid,),
-            ).fetchall()
-        uconn.close()
+        try:
+            if ssid is None:
+                mrows = uconn.execute(
+                    "SELECT question_id, subject_name, topic_name FROM User_Mistakes ORDER BY timestamp DESC"
+                ).fetchall()
+            else:
+                mrows = uconn.execute(
+                    "SELECT question_id, subject_name, topic_name FROM User_Mistakes WHERE subsubcat_id=? ORDER BY timestamp DESC",
+                    (ssid,),
+                ).fetchall()
+        finally:
+            uconn.close()
 
         if not mrows:
             return
@@ -2666,299 +5760,1339 @@ class MistakesScreen(Screen):
         quiz_scr.prepare_mistakes_quiz(questions, title=f"Mistakes: {title}")
         goto(self.manager, "quiz", "left")
 
-
 # --- SCREEN 7: SUBJECT-WISE ACCURACY TRACKER ---
+# --- APP SETTINGS & VIBRATION HELPERS ---
+def get_app_setting(key, default=""):
+    try:
+        conn = sqlite3.connect(USER_DB_PATH)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS App_Meta (k TEXT PRIMARY KEY, v TEXT)")
+            row = conn.execute("SELECT v FROM App_Meta WHERE k = ?", (key,)).fetchone()
+            return row[0] if row and row[0] is not None else default
+        finally:
+            conn.close()
+    except Exception:
+        return default
+
+
+def set_app_setting(key, value):
+    try:
+        conn = sqlite3.connect(USER_DB_PATH)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS App_Meta (k TEXT PRIMARY KEY, v TEXT)")
+            conn.execute(
+                "INSERT INTO App_Meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (key, str(value)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def trigger_wrong_vibration(force_strength=None):
+    """Vibrate on wrong answer using saved intensity (light/medium/strong)."""
+    if force_strength is None and get_app_setting("vib_enabled", "1") != "1":
+        return
+    strength = (force_strength or get_app_setting("vib_strength", "medium")).lower()
+    ms_map = {"light": 40, "medium": 95, "strong": 180}
+    ms = ms_map.get(strength, 95)
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Context = autoclass("android.content.Context")
+        vibrator = PythonActivity.mActivity.getSystemService(Context.VIBRATOR_SERVICE)
+        if vibrator is not None:
+            vibrator.vibrate(ms)
+            return
+    except Exception:
+        pass
+    try:
+        from plyer import vibrator as plyer_vib
+        plyer_vib.vibrate(time=ms / 1000.0)
+    except Exception:
+        pass
+
+
 class PerformanceScreen(Screen):
-    FILTERS = [
-        ("all", "All"),
-        ("weak", "Weak (<50%)"),
-        ("mid", "50-74%"),
-        ("strong", "Strong (75%+)"),
-        ("untouched", "0 Att"),
-    ]
+    """Modern Profile & Stats Hub: RxBank ID Card, Stats, Vault, About Developer & Settings."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.active_filter = "all"
-        self.sort_mode = "weakest"
-        self.filter_btns = {}
+        self.vib_btns = {}
+        self._suppress_switch = False
+        self._build_ui()
 
-        wrap = BoxLayout(padding=14)
-        self.card = GlassCard(orientation="vertical", padding=14, spacing=8)
-        bar, self.head = make_header("Performance Stats", lambda x: goto(self.manager, "home", "right"))
-        self.card.add_widget(bar)
-
-        all_hdr = Label(
-            text="[b]1. ALL-TIME STATS[/b]",
-            markup=True, font_size=15, size_hint_y=None, height=24, halign="left"
+    def _build_ui(self):
+        root = BoxLayout(orientation="vertical")
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.content = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(14), ui_kit.METRICS["pad_screen"], dp(22)],
+            spacing=ui_kit.METRICS["gap_md"],
+            size_hint_y=None,
         )
-        all_hdr.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
-        self.all_hdr = all_hdr
-        self.card.add_widget(all_hdr)
+        self.content.bind(minimum_height=self.content.setter("height"))
 
-        self.all_time_banner = WrapLabel(
-            text="", markup=True, font_size=14, size_hint_y=None
-        )
-        self.card.add_widget(self.all_time_banner)
+        # 1. RXBANK STUDENT ID CARD (HeroCard)
+        id_card = ui_kit.HeroCard(size_hint_y=None, height=dp(156))
 
-        subj_hdr_row = BoxLayout(size_hint_y=None, height=34, spacing=8)
-        self.subj_hdr = Label(
-            text="[b]2. ALL SUBJECTS[/b]",
-            markup=True, font_size=15, halign="left", valign="middle", size_hint_x=0.62
+        brand_row = BoxLayout(size_hint_y=None, height=dp(24))
+        brand_lbl = Label(
+            text="RxBank",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["lime"],
+            halign="left",
+            valign="middle",
         )
-        self.subj_hdr.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
-        self.sort_btn = ModernButton(
-            text="Sort: Weakest", size_hint_x=0.38, bg_color=(0.24, 0.42, 0.68, 1)
+        brand_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        role_lbl = Label(
+            text="PHARMA ASPIRANT ID",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="right",
+            valign="middle",
         )
-        self.sort_btn.bind(on_press=self._toggle_sort)
-        subj_hdr_row.add_widget(self.subj_hdr)
-        subj_hdr_row.add_widget(self.sort_btn)
-        self.card.add_widget(subj_hdr_row)
+        role_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        brand_row.add_widget(brand_lbl)
+        brand_row.add_widget(role_lbl)
 
-        filter_bar = BoxLayout(size_hint_y=None, height=34, spacing=4)
-        for key, label in self.FILTERS:
+        user_row = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(12))
+        user_row.add_widget(
+            ui_kit.IconBadge(
+                icon="person",
+                bg_color=ui_kit.COLORS["lime_soft"],
+                icon_color=ui_kit.COLORS["lime_dark"],
+                badge_size=dp(50),
+            )
+        )
+        u_txt = BoxLayout(orientation="vertical", spacing=dp(2))
+        self.id_name_lbl = Label(
+            text="Student",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["white"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.id_name_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.id_user_lbl = Label(
+            text="@rxbank_user",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.id_user_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        u_txt.add_widget(self.id_name_lbl)
+        u_txt.add_widget(self.id_user_lbl)
+
+        edit_btn = ui_kit.PillButton(
+            text="Edit",
+            size_hint_x=None,
+            width=dp(82),
+            height=dp(36),
+        )
+        edit_btn.bind(on_release=lambda *_: open_profile_popup(on_saved=lambda *a: self.on_pre_enter()))
+        user_row.add_widget(u_txt)
+        user_row.add_widget(edit_btn)
+
+        id_foot = Label(
+            text="RxBank: Pharma Quiz  •  Verified Offline Profile",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["white_soft"],
+            halign="left",
+            valign="bottom",
+            size_hint_y=None,
+            height=dp(20),
+        )
+        id_foot.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        id_card.add_widget(brand_row)
+        id_card.add_widget(user_row)
+        id_card.add_widget(id_foot)
+        self.content.add_widget(id_card)
+
+        # 2. PERFORMANCE STATS SECTION
+        self.content.add_widget(self._section_title("Performance Stats"))
+
+        stats_grid = GridLayout(cols=3, spacing=dp(8), size_hint_y=None, height=dp(86))
+        self.stat_att_val, att_tile = self._stat_tile("Attempted", "0", ui_kit.COLORS["blue_dark"])
+        self.stat_acc_val, acc_tile = self._stat_tile("Accuracy", "0%", ui_kit.COLORS["success"])
+        self.stat_rw_val, rw_tile = self._stat_tile("Right / Wrong", "0 / 0", ui_kit.COLORS["warning"])
+        stats_grid.add_widget(att_tile)
+        stats_grid.add_widget(acc_tile)
+        stats_grid.add_widget(rw_tile)
+        self.content.add_widget(stats_grid)
+
+        # Subject breakdown card
+        self.subj_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=dp(14),
+            spacing=dp(8),
+            size_hint_y=None,
+        )
+        self.subj_card.bind(minimum_height=self.subj_card.setter("height"))
+        self.content.add_widget(self.subj_card)
+
+        # 3. STUDY VAULT & REPORTS
+        self.content.add_widget(self._section_title("Study Vault & Reports"))
+
+        self.saved_sub_lbl, saved_row = self._menu_row(
+            "Saved Notes (MCQ)", "Offline exported MCQ sheets", "bookmark",
+            ui_kit.COLORS["lime_soft"], ui_kit.COLORS["lime_dark"],
+            lambda *_: goto(self.manager, "saved_notes", "left"),
+        )
+        _, theory_row = self._menu_row(
+            "Theory Notes", "Detailed subject-wise pharmacy theory", "book",
+            ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"],
+            self._open_theory_notes,
+        )
+        self.rep_sub_lbl, rep_row = self._menu_row(
+            "Reported MCQs", "View your flagged questions", "warning",
+            ui_kit.COLORS["danger_soft"], ui_kit.COLORS["danger"],
+            self._open_reported_popup,
+        )
+        self.content.add_widget(saved_row)
+        self.content.add_widget(theory_row)
+        self.content.add_widget(rep_row)
+
+        # 4. ABOUT DEVELOPER
+        self.content.add_widget(self._section_title("About"))
+        _, about_row = self._menu_row(
+            "About Developer", "Prabhjot Singh  •  RxBank: Pharma Quiz", "info",
+            ui_kit.COLORS["warning_soft"], ui_kit.COLORS["warning"],
+            lambda *_: goto(self.manager, "about_author", "left"),
+        )
+        self.content.add_widget(about_row)
+
+        # 5. SETTINGS (Dark Mode + Vibration Toggle & Intensity)
+        self.content.add_widget(self._section_title("Settings"))
+
+        set_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=dp(14),
+            spacing=dp(12),
+            size_hint_y=None,
+        )
+        set_card.bind(minimum_height=set_card.setter("height"))
+
+        # Dark Mode Row
+        dm_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(10))
+        dm_txt = BoxLayout(orientation="vertical")
+        dm_t = Label(
+            text="Dark Mode",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+        )
+        dm_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        dm_s = Label(
+            text="Switch app theme (applies across screens)",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+        )
+        dm_s.bind(size=lambda w, s: setattr(w, "text_size", s))
+        dm_txt.add_widget(dm_t)
+        dm_txt.add_widget(dm_s)
+        self.dark_switch = ui_kit.ModernSwitch(size_hint=(None, None), size=(dp(56), dp(38)))
+        self.dark_switch.bind(active=self._on_dark_toggle)
+        dm_row.add_widget(dm_txt)
+        dm_row.add_widget(self.dark_switch)
+        set_card.add_widget(dm_row)
+
+        # Wrong-Answer Vibration Row
+        vb_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(10))
+        vb_txt = BoxLayout(orientation="vertical")
+        vb_t = Label(
+            text="Wrong-Answer Vibration",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+        )
+        vb_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        vb_s = Label(
+            text="Haptic buzz when you tap a wrong option",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+        )
+        vb_s.bind(size=lambda w, s: setattr(w, "text_size", s))
+        vb_txt.add_widget(vb_t)
+        vb_txt.add_widget(vb_s)
+        self.vib_switch = ui_kit.ModernSwitch(size_hint=(None, None), size=(dp(56), dp(38)))
+        self.vib_switch.bind(active=self._on_vib_toggle)
+        vb_row.add_widget(vb_txt)
+        vb_row.add_widget(self.vib_switch)
+        set_card.add_widget(vb_row)
+
+        # Vibration Intensity Selector
+        int_lbl = Label(
+            text="Vibration Intensity (tap to test)",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        int_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        set_card.add_widget(int_lbl)
+
+        int_row = GridLayout(cols=3, spacing=dp(8), size_hint_y=None, height=dp(36))
+        for key, label in (("light", "Light"), ("medium", "Medium"), ("strong", "Strong")):
             btn = Button(
-                text=label, font_size=11, bold=True,
-                background_normal="", background_color=(0.35, 0.38, 0.44, 1)
+                text=label,
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_sub"],
+                background_normal="",
+                background_color=ui_kit.COLORS.get("border", (0.88, 0.91, 0.95, 1)),
+                color=ui_kit.COLORS["text"],
             )
-            btn.bind(on_press=lambda b, k=key: self._set_filter(k))
-            self.filter_btns[key] = btn
-            filter_bar.add_widget(btn)
-        self.card.add_widget(filter_bar)
+            btn.bind(on_release=lambda _b, k=key: self._set_vib_strength(k))
+            self.vib_btns[key] = btn
+            int_row.add_widget(btn)
+        set_card.add_widget(int_row)
 
-        scroll = ScrollView()
-        self.list_box = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
-        self.list_box.bind(minimum_height=self.list_box.setter("height"))
-        scroll.add_widget(self.list_box)
-        self.card.add_widget(scroll)
+        self.content.add_widget(set_card)
 
-        b_reset = ModernButton(text="Reset Accuracy Stats", size_hint_y=None, height=42, bg_color=(0.45, 0.45, 0.5, 1))
-        b_reset.bind(on_press=self.reset_stats)
-        self.card.add_widget(b_reset)
+        scroll.add_widget(self.content)
+        root.add_widget(scroll)
+        self.add_widget(root)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
-
-    def _set_filter(self, key):
-        self.active_filter = key
-        self._refresh_filter_styles()
-        self.load_stats()
-
-    def _toggle_sort(self, instance):
-        if self.sort_mode == "weakest":
-            self.sort_mode = "alpha"
-            self.sort_btn.text = "Sort: A-Z"
-        else:
-            self.sort_mode = "weakest"
-            self.sort_btn.text = "Sort: Weakest"
-        self.load_stats()
-
-    def _refresh_filter_styles(self):
-        for k, btn in self.filter_btns.items():
-            if k == self.active_filter:
-                btn.background_color = (0.12, 0.58, 0.34, 1)
-            else:
-                btn.background_color = (0.55, 0.58, 0.64, 1) if not THEME["dark"] else (0.28, 0.31, 0.38, 1)
-
-    def on_pre_enter(self):
-        sync_theme()
-        self.card.refresh()
-        self.head.color = THEME["text"]
-        self.all_hdr.color = THEME["text"]
-        self.subj_hdr.color = THEME["text"]
-        self.all_time_banner.color = (0.38, 0.72, 1.0, 1) if THEME["dark"] else (0.1, 0.36, 0.68, 1)
-        self._refresh_filter_styles()
-        self.load_stats()
-
-    def load_stats(self):
-        self.list_box.clear_widgets()
-        conn = sqlite3.connect(USER_DB_PATH)
-        _ensure_stats_schema(conn)
-        s_rows = conn.execute(
-            "SELECT subject_name, attempted, correct, wrong, skipped, total_sec FROM Subject_Stats"
-        ).fetchall()
-        d_rows = conn.execute(
-            "SELECT stat_date, attempted, correct, wrong, skipped, total_sec FROM All_Time_Daily_Stats"
-        ).fetchall()
-        conn.close()
-
-        stats_by_subj = {}
-        for subj, att, corr, wrong, skip, tsec in s_rows:
-            a = int(att or 0)
-            c = int(corr or 0)
-            w = int(wrong if wrong is not None else max(a - c, 0))
-            sk = int(skip or 0)
-            ts = float(tsec or 0.0)
-            stats_by_subj[(subj or "General").strip()] = (a, c, w, sk, ts)
-
-        tot_att = sum(x[0] for x in stats_by_subj.values())
-        tot_corr = sum(x[1] for x in stats_by_subj.values())
-        tot_wrong = sum(x[2] for x in stats_by_subj.values())
-        tot_skip = sum(x[3] for x in stats_by_subj.values())
-        tot_sec = sum(x[4] for x in stats_by_subj.values())
-
-        if not tot_att and not tot_skip and d_rows:
-            tot_att = sum(int(r[1] or 0) for r in d_rows)
-            tot_corr = sum(int(r[2] or 0) for r in d_rows)
-            tot_wrong = sum(int(r[3] if r[3] is not None else max((r[1] or 0) - (r[2] or 0), 0)) for r in d_rows)
-            tot_skip = sum(int(r[4] or 0) for r in d_rows)
-            tot_sec = sum(float(r[5] or 0.0) for r in d_rows)
-
-        overall_pct = (tot_corr / tot_att) * 100.0 if tot_att > 0 else 0.0
-        all_denom = tot_att + tot_skip
-        all_time_per_mcq = _fmt_sec_per_mcq(tot_sec, all_denom)
-
-        self.all_time_banner.text = (
-            f"[b]Attempted:[/b] {tot_att}  |  [b]Right:[/b] {tot_corr}  |  "
-            f"[b]Wrong:[/b] {tot_wrong}  |  [b]Skipped:[/b] {tot_skip}\n"
-            f"[b]Time/MCQ:[/b] {all_time_per_mcq}  |  [b]Accuracy:[/b] {overall_pct:.1f}%"
+    def _section_title(self, text):
+        lbl = Label(
+            text=text,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
         )
+        lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        return lbl
 
-        all_subjects = get_all_subject_names()
-        items = []
-        for subj in all_subjects:
-            a, c, w, sk, ts = stats_by_subj.get(subj, (0, 0, 0, 0, 0.0))
-            pct = (c / a) * 100.0 if a > 0 else 0.0
-            t_per_mcq = _fmt_sec_per_mcq(ts, a + sk)
-            if a == 0:
-                bucket, tag, col = "untouched", "No Attempts", THEME["subtext"]
-            elif pct >= 75:
-                bucket, tag, col = "strong", "Strong", (0.1, 0.6, 0.3, 1)
-            elif pct >= 50:
-                bucket, tag, col = "mid", "Needs Practice", (0.85, 0.48, 0.08, 1)
+    def _stat_tile(self, title, val, accent):
+        card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=[dp(10), dp(12), dp(10), dp(12)],
+            spacing=dp(4),
+            size_hint_y=None,
+            height=dp(86),
+        )
+        v_lbl = Label(
+            text=val,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=accent,
+            halign="center",
+            valign="middle",
+        )
+        t_lbl = Label(
+            text=title,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        card.add_widget(v_lbl)
+        card.add_widget(t_lbl)
+        return v_lbl, card
+
+    def _menu_row(self, title, subtitle, icon, bg_c, ic_c, callback):
+        card = _ClickableCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(66),
+            padding=[dp(14), dp(10), dp(14), dp(10)],
+            spacing=dp(12),
+        )
+        card.add_widget(ui_kit.IconBadge(icon=icon, bg_color=bg_c, icon_color=ic_c, badge_size=dp(40)))
+        txt = BoxLayout(orientation="vertical", spacing=dp(2))
+        t_lbl = Label(
+            text=title,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+        )
+        t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        s_lbl = Label(
+            text=subtitle,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        txt.add_widget(t_lbl)
+        txt.add_widget(s_lbl)
+        arrow = Label(
+            text=">",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["muted"],
+            size_hint_x=None,
+            width=dp(22),
+            halign="right",
+            valign="middle",
+        )
+        card.add_widget(txt)
+        card.add_widget(arrow)
+        card.bind(on_release=callback)
+        return s_lbl, card
+
+    def on_pre_enter(self, *args):
+        # 1. Profile ID Card
+        try:
+            prof = get_user_profile()
+            if isinstance(prof, dict):
+                name = (prof.get("display_name") or prof.get("name") or "Student").strip()
+                uname = (prof.get("username") or prof.get("user_id") or name.lower().replace(" ", "_")).strip()
+            elif isinstance(prof, (tuple, list)) and prof:
+                name = str(prof[0] or "Student").strip()
+                uname = str(prof[1] if len(prof) > 1 and prof[1] else name.lower().replace(" ", "_")).strip()
             else:
-                bucket, tag, col = "weak", "Weak", (0.8, 0.18, 0.18, 1)
-            items.append({
-                "subj": subj, "att": a, "corr": c, "wrong": w, "skip": sk,
-                "pct": pct, "t_per_mcq": t_per_mcq, "bucket": bucket, "tag": tag, "col": col,
-            })
+                name, uname = "Student", "rxbank_user"
+        except Exception:
+            name, uname = "Student", "rxbank_user"
 
-        if self.active_filter != "all":
-            items = [it for it in items if it["bucket"] == self.active_filter]
+        self.id_name_lbl.text = name
+        self.id_user_lbl.text = f"@{uname.lstrip('@')}"
 
-        if self.sort_mode == "weakest":
-            items.sort(key=lambda it: (it["att"] == 0, it["pct"], it["subj"].lower()))
+        # 2. Performance Stats + Vault counts
+        self._load_stats_and_counts()
+
+        # 3. Settings state
+        self._suppress_switch = True
+        self.dark_switch.active = (get_app_setting("dark_mode", "0") == "1") or bool(THEME.get("dark"))
+        self.vib_switch.active = get_app_setting("vib_enabled", "1") == "1"
+        self._suppress_switch = False
+        self._refresh_vib_styles(get_app_setting("vib_strength", "medium"))
+
+    def _load_stats_and_counts(self):
+        tot_att = tot_corr = tot_wrong = 0
+        s_rows = []
+        saved_cnt = rep_cnt = 0
+
+        if os.path.exists(USER_DB_PATH):
+            conn = sqlite3.connect(USER_DB_PATH)
+            try:
+                _ensure_stats_schema(conn)
+                s_rows = conn.execute(
+                    "SELECT subject_name, attempted, correct, wrong FROM Subject_Stats ORDER BY attempted DESC"
+                ).fetchall()
+                for _, a, c, w in s_rows:
+                    tot_att += int(a or 0)
+                    tot_corr += int(c or 0)
+                    tot_wrong += int(w if w is not None else max(int(a or 0) - int(c or 0), 0))
+                try:
+                    saved_cnt = conn.execute("SELECT COUNT(*) FROM Saved_Notes").fetchone()[0]
+                except Exception:
+                    saved_cnt = 0
+                try:
+                    rep_cnt = conn.execute("SELECT COUNT(*) FROM Reported_MCQs").fetchone()[0]
+                except Exception:
+                    rep_cnt = 0
+            finally:
+                conn.close()
+
+        acc = (tot_corr / tot_att) * 100.0 if tot_att > 0 else 0.0
+        self.stat_att_val.text = str(tot_att)
+        self.stat_acc_val.text = f"{acc:.0f}%"
+        self.stat_rw_val.text = f"{tot_corr} / {tot_wrong}"
+
+        self.saved_sub_lbl.text = f"{saved_cnt} saved MCQ sheets" if saved_cnt else "Offline exported MCQ sheets"
+        self.rep_sub_lbl.text = f"{rep_cnt} reported MCQs" if rep_cnt else "No MCQs reported yet"
+
+        # Top 4 subject breakdown bars
+        self.subj_card.clear_widgets()
+        hdr = Label(
+            text="Subject Accuracy",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
+        )
+        hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.subj_card.add_widget(hdr)
+
+        active_rows = [r for r in s_rows if int(r[1] or 0) > 0][:4]
+        if not active_rows:
+            empty = Label(
+                text="Attempt a quiz to see your subject-wise accuracy bars here.",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_sub"],
+                color=ui_kit.COLORS["subtext"],
+                halign="left",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(28),
+            )
+            empty.bind(size=lambda w, s: setattr(w, "text_size", s))
+            self.subj_card.add_widget(empty)
         else:
-            items.sort(key=lambda it: it["subj"].lower())
+            for subj, a, c, _ in active_rows:
+                pct = (int(c or 0) / int(a)) * 100.0
+                row = BoxLayout(size_hint_y=None, height=dp(20))
+                nl = Label(
+                    text=str(subj or "General"),
+                    font_name=ui_kit.FONT_REGULAR,
+                    font_size=ui_kit.METRICS["font_sub"],
+                    color=ui_kit.COLORS["text"],
+                    halign="left",
+                    shorten=True,
+                    shorten_from="right",
+                )
+                nl.bind(size=lambda w, s: setattr(w, "text_size", s))
+                pl = Label(
+                    text=f"{pct:.0f}% ({int(c or 0)}/{int(a)})",
+                    font_name=ui_kit.FONT_BOLD,
+                    font_size=ui_kit.METRICS["font_tiny"],
+                    color=ui_kit.COLORS["subtext"],
+                    size_hint_x=None,
+                    width=dp(90),
+                    halign="right",
+                )
+                pl.bind(size=lambda w, s: setattr(w, "text_size", s))
+                row.add_widget(nl)
+                row.add_widget(pl)
+                self.subj_card.add_widget(row)
+                bar_col = ui_kit.COLORS["success"] if pct >= 70 else (ui_kit.COLORS["warning"] if pct >= 45 else ui_kit.COLORS["danger"])
+                self.subj_card.add_widget(ui_kit.ThinProgressBar(value=pct, fill_color=bar_col))
 
-        if not items:
-            empty_lbl = WrapLabel(
-                text="No subjects match this filter yet.",
-                font_size=14, color=THEME["subtext"], size_hint_y=None
-            )
-            self.list_box.add_widget(empty_lbl)
+    def _on_dark_toggle(self, instance, active):
+        if self._suppress_switch:
             return
+        set_app_setting("dark_mode", "1" if active else "0")
+        sync_theme()
 
-        for it in items:
-            row_box = BoxLayout(orientation="vertical", spacing=3, size_hint_y=None, height=74)
-            top_lbl = Label(
-                text=f"[b]{it['subj']}[/b] — {it['pct']:.1f}% Accuracy  [{it['tag']}]",
-                markup=True, color=it["col"], font_size=14,
-                size_hint_y=None, height=24, halign="left"
+    def _on_vib_toggle(self, instance, active):
+        if self._suppress_switch:
+            return
+        set_app_setting("vib_enabled", "1" if active else "0")
+        if active:
+            trigger_wrong_vibration()
+
+    def _set_vib_strength(self, key):
+        set_app_setting("vib_strength", key)
+        self._refresh_vib_styles(key)
+        trigger_wrong_vibration(force_strength=key)
+
+    def _refresh_vib_styles(self, active_key):
+        for k, btn in self.vib_btns.items():
+            if k == active_key:
+                btn.background_color = ui_kit.COLORS["hero_bg"]
+                btn.color = ui_kit.COLORS["white"]
+            else:
+                btn.background_color = ui_kit.COLORS.get("border", (0.88, 0.91, 0.95, 1))
+                btn.color = ui_kit.COLORS["text"]
+
+    def _open_theory_notes(self, instance):
+        self.manager.get_screen("theory_notes").back_screen = self.name
+        goto(self.manager, "theory_notes", "left")
+
+    def _open_reported_popup(self, instance):
+        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
+        scroll = ScrollView()
+        lst = BoxLayout(orientation="vertical", spacing=dp(8), size_hint_y=None)
+        lst.bind(minimum_height=lst.setter("height"))
+
+        rows = []
+        if os.path.exists(USER_DB_PATH):
+            try:
+                conn = sqlite3.connect(USER_DB_PATH)
+                try:
+                    rows = conn.execute(
+                        "SELECT question_key, reasons, status, synced FROM Reported_MCQs ORDER BY id DESC LIMIT 30"
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except Exception:
+                rows = []
+
+        if not rows:
+            lst.add_widget(
+                Label(
+                    text="You haven't reported any MCQs yet.",
+                    font_name=ui_kit.FONT_REGULAR,
+                    font_size=ui_kit.METRICS["font_body"],
+                    color=ui_kit.COLORS["white"],
+                    size_hint_y=None,
+                    height=dp(44),
+                )
             )
-            top_lbl.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
+        else:
+            for qkey, reasons, status, synced in rows:
+                sync_txt = "Synced" if synced else "Pending sync"
+                lbl = Label(
+                    text=f"• {str(qkey)[:48]}\n  Reason: {reasons or 'Flagged'} ({sync_txt})",
+                    font_name=ui_kit.FONT_REGULAR,
+                    font_size=ui_kit.METRICS["font_sub"],
+                    color=ui_kit.COLORS["white"],
+                    halign="left",
+                    valign="top",
+                    size_hint_y=None,
+                    height=dp(48),
+                )
+                lbl.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
+                lst.add_widget(lbl)
 
-            sub_lbl = Label(
-                text=f"Att: {it['att']} | Right: {it['corr']} | Wrong: {it['wrong']} | Skip: {it['skip']} | Time/MCQ: {it['t_per_mcq']}",
-                color=THEME["text"], font_size=12,
-                size_hint_y=None, height=20, halign="left"
-            )
-            sub_lbl.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
-
-            bar = ProgressBar(max=100, value=it["pct"] if it["att"] > 0 else 0, size_hint_y=None, height=16)
-            row_box.add_widget(top_lbl)
-            row_box.add_widget(sub_lbl)
-            row_box.add_widget(bar)
-            self.list_box.add_widget(row_box)
-
-    def reset_stats(self, instance):
-        conn = sqlite3.connect(USER_DB_PATH)
-        _ensure_stats_schema(conn)
-        conn.execute("DELETE FROM Subject_Stats")
-        conn.execute("DELETE FROM All_Time_Daily_Stats")
-        conn.commit()
-        conn.close()
-        self.load_stats()
+        scroll.add_widget(lst)
+        close_btn = ui_kit.PillButton(text="Close", height=dp(40))
+        box.add_widget(scroll)
+        box.add_widget(close_btn)
+        pop = Popup(title=f"Reported MCQs ({len(rows)})", content=box, size_hint=(0.9, 0.72))
+        close_btn.bind(on_release=pop.dismiss)
+        pop.open()
 
 
-# --- SCREEN 8: LEADERBOARD (ALL-TIME & LAST WEEK) ---
 class LeaderboardScreen(Screen):
+    """Modern ui_kit Leaderboard (Light & Dark Mode ready)."""
+
     LEADERBOARD_URL = "https://Happysingh.pythonanywhere.com/api/leaderboard"
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.period = "all_time"
 
-        wrap = BoxLayout(padding=16)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
-        bar, self.head = make_header("Leaderboard", lambda x: goto(self.manager, "home", "right"))
-        self.card.add_widget(bar)
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
 
-        tabs = BoxLayout(size_hint_y=None, height=42, spacing=8)
-        self.tab_all = ModernButton(text="All-Time", bg_color=(0.12, 0.45, 0.78, 1))
-        self.tab_week = ModernButton(text="Last Week", bg_color=(0.45, 0.45, 0.5, 1))
-        self.tab_all.bind(on_press=lambda x: self.load_board("all_time"))
-        self.tab_week.bind(on_press=lambda x: self.load_board("weekly"))
+        # Top Bar
+        bar = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.head = Label(
+            text="Leaderboard",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.sub_head = Label(
+            text="All-Time Rankings",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.sub_head.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        title_col.add_widget(self.head)
+        title_col.add_widget(self.sub_head)
+        bar.add_widget(back_btn)
+        bar.add_widget(title_col)
+        root.add_widget(bar)
+
+        # Period Tabs
+        tabs = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+        self.tab_all = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["hero_bg"],
+            fg_rgba=ui_kit.COLORS["white"],
+            text="All-Time",
+            font_size=ui_kit.METRICS["font_sub"],
+        )
+        self.tab_week = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["card"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="Last Week",
+            font_size=ui_kit.METRICS["font_sub"],
+        )
+        self.tab_all.bind(on_release=lambda x: self.load_board("all_time"))
+        self.tab_week.bind(on_release=lambda x: self.load_board("weekly"))
         tabs.add_widget(self.tab_all)
         tabs.add_widget(self.tab_week)
-        self.card.add_widget(tabs)
+        root.add_widget(tabs)
 
-        self.status_lbl = WrapLabel(text="", font_size=13, color=THEME["subtext"], size_hint_y=None)
-        self.card.add_widget(self.status_lbl)
+        # Status Label
+        self.status_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(24),
+        )
+        self.status_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        root.add_widget(self.status_lbl)
 
-        scroll = ScrollView()
-        self.list_box = BoxLayout(orientation="vertical", spacing=8, size_hint_y=None)
+        # Scrollable Rankings
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.list_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(14)],
+        )
         self.list_box.bind(minimum_height=self.list_box.setter("height"))
         scroll.add_widget(self.list_box)
-        self.card.add_widget(scroll)
+        root.add_widget(scroll)
 
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
+
+    def _add_msg_card(self, title_txt, sub_txt, show_retry=False):
+        card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(16),
+            spacing=dp(8),
+            radius=dp(16),
+        )
+        card.bind(minimum_height=card.setter("height"))
+        t = Label(
+            text=title_txt,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(26),
+        )
+        t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        s = Label(
+            text=sub_txt,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="center",
+            valign="top",
+            size_hint_y=None,
+        )
+        s.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(24))),
+        )
+        card.add_widget(t)
+        card.add_widget(s)
+        if show_retry:
+            retry_btn = ui_kit.PillButton(
+                text="Tap to Retry",
+                size_hint_y=None,
+                height=dp(44),
+            )
+            retry_btn.bind(on_release=lambda x: self.load_board(self.period))
+            card.add_widget(retry_btn)
+        self.list_box.add_widget(card)
 
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.head.color = THEME["text"]
-        self.status_lbl.color = THEME["subtext"]
+        self.head.color = ui_kit.COLORS["text"]
+        self.sub_head.color = ui_kit.COLORS["subtext"]
+        self.status_lbl.color = ui_kit.COLORS["subtext"]
         self.load_board(self.period)
 
     def load_board(self, period):
         self.period = period
-        self.tab_all.set_bg((0.12, 0.45, 0.78, 1) if period == "all_time" else (0.45, 0.45, 0.5, 1))
-        self.tab_week.set_bg((0.85, 0.45, 0.08, 1) if period == "weekly" else (0.45, 0.45, 0.5, 1))
+        amber = ui_kit.COLORS.get("warning", (0.85, 0.52, 0.1, 1))
+        idle_bg = ui_kit.COLORS["card"]
+        idle_fg = ui_kit.COLORS["text"]
+
+        self.tab_all.set_style(
+            ui_kit.COLORS["hero_bg"] if period == "all_time" else idle_bg,
+            ui_kit.COLORS["white"] if period == "all_time" else idle_fg,
+        )
+        self.tab_week.set_style(
+            amber if period == "weekly" else idle_bg,
+            ui_kit.COLORS["white"] if period == "weekly" else idle_fg,
+        )
+        self.sub_head.text = "Last 7 Days Rankings" if period == "weekly" else "All-Time Rankings"
         self.list_box.clear_widgets()
 
         if "YOUR_USERNAME" in self.LEADERBOARD_URL:
-            self.status_lbl.text = "Set LEADERBOARD_URL once your API is live on PythonAnywhere."
-            self.list_box.add_widget(WrapLabel(
-                text="Leaderboard API not configured yet.\n\nOnce hosted, Top 50 All-Time and Last Week scores will appear here.",
-                color=THEME["text"], size_hint_y=None
-            ))
+            self.status_lbl.text = "Leaderboard API not configured."
+            self._add_msg_card(
+                "API Not Configured",
+                "Set LEADERBOARD_URL once your API is live on PythonAnywhere.",
+            )
             return
 
         self.status_lbl.text = "Loading rankings..."
-        try:
-            url = f"{self.LEADERBOARD_URL}?type={period}"
-            with urllib.request.urlopen(url, timeout=8) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            entries = payload.get("entries", [])
-            self.status_lbl.text = f"Showing Top {len(entries)} ({'Last 7 Days' if period == 'weekly' else 'All-Time'})"
-            if not entries:
-                self.list_box.add_widget(WrapLabel(text="No scores submitted yet.", color=THEME["text"], size_hint_y=None))
-                return
-            for item in entries:
-                row = ModernButton(
-                    text=f"#{item['rank']}   {item['display_name']}   —   {item['score']} pts",
-                    size_hint_y=None, height=46, bg_color=(0.16, 0.42, 0.65, 1)
-                )
-                self.list_box.add_widget(row)
-        except Exception as e:
-            self.status_lbl.text = f"Could not load leaderboard: {e}"
+        req_period = period
 
+        def _worker():
+            try:
+                url = f"{self.LEADERBOARD_URL}?type={req_period}"
+                req = urllib.request.Request(url, headers={"User-Agent": "RxBankApp/1.0"})
+                with urllib.request.urlopen(req, timeout=20, context=_get_ssl_context()) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                entries = payload.get("entries", [])
+                Clock.schedule_once(lambda dt: self._render_board(req_period, entries, None), 0)
+            except Exception as e:
+                err_msg = str(e)
+                Clock.schedule_once(lambda dt: self._render_board(req_period, None, err_msg), 0)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_board(self, period, entries, err_msg):
+        if period != self.period:
+            return
+        self.list_box.clear_widgets()
+        if err_msg is not None:
+            self.status_lbl.text = "Connection error"
+            self._add_msg_card("Could Not Load Leaderboard", err_msg, show_retry=True)
+            return
+
+        self.status_lbl.text = f"Showing Top {len(entries)} ({'Last 7 Days' if period == 'weekly' else 'All-Time'})"
+        if not entries:
+            self._add_msg_card("No Scores Yet", "Complete a quiz to appear on the leaderboard!")
+            return
+
+        for item in entries:
+            rank = int(item.get("rank", 0))
+            name = str(item.get("display_name", "Student"))
+            score = item.get("score", 0)
+
+            if rank == 1:
+                bg_c = (0.98, 0.88, 0.55, 1)
+                fg_c = (0.52, 0.34, 0.02, 1)
+            elif rank == 2:
+                bg_c = ui_kit.COLORS["blue_soft"]
+                fg_c = ui_kit.COLORS["blue_dark"]
+            elif rank == 3:
+                bg_c = ui_kit.COLORS["lime_soft"]
+                fg_c = ui_kit.COLORS["lime_dark"]
+            else:
+                bg_c = ui_kit.COLORS["bg"]
+                fg_c = ui_kit.COLORS["subtext"]
+
+            row = ui_kit.ElevatedCard(
+                orientation="horizontal",
+                size_hint_y=None,
+                height=dp(64),
+                padding=[dp(12), dp(8), dp(14), dp(8)],
+                spacing=dp(12),
+                radius=dp(16),
+            )
+            rank_badge = _ChipBtn(
+                bg_rgba=bg_c,
+                fg_rgba=fg_c,
+                text=f"#{rank}",
+                size_hint_x=None,
+                width=dp(52),
+                font_size=ui_kit.METRICS["font_sub"],
+                radius=dp(12),
+            )
+            name_lbl = Label(
+                text=name,
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="left",
+                valign="middle",
+                shorten=True,
+                shorten_from="right",
+            )
+            name_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+            pts_lbl = Label(
+                text=f"{score} pts",
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_sub"],
+                color=ui_kit.COLORS["blue"],
+                halign="right",
+                valign="middle",
+                size_hint_x=None,
+                width=dp(88),
+            )
+            pts_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+            row.add_widget(rank_badge)
+            row.add_widget(name_lbl)
+            row.add_widget(pts_lbl)
+            self.list_box.add_widget(row)
 
 # --- MAIN APP ---
 # --- SCREEN 9: ABOUT AUTHOR ---
+
+class TheoryNotesScreen(Screen):
+    """Offline subject-wise Theory Notes library powered by exam_bank.db (Light & Dark ready)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.back_screen = "subjects"
+        self.all_notes = []
+        self.selected_subject = "All Subjects"
+        self.search_query = ""
+
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
+
+        # Top Bar
+        top = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=lambda x: go_back(self.manager, fallback=self.back_screen))
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.hdr = Label(
+            text="Theory Notes",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.sub_hdr = Label(
+            text="Offline Chapter Library",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.sub_hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        title_col.add_widget(self.hdr)
+        title_col.add_widget(self.sub_hdr)
+        top.add_widget(back_btn)
+        top.add_widget(title_col)
+        root.add_widget(top)
+
+        # Search + Subject filter
+        filter_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        self.search_inp = TextInput(
+            hint_text="Search theory chapters...",
+            multiline=False,
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_sub"],
+            background_normal="",
+            background_active="",
+            background_color=ui_kit.COLORS["card"],
+            foreground_color=ui_kit.COLORS["text"],
+            hint_text_color=ui_kit.COLORS["subtext"],
+            cursor_color=ui_kit.COLORS["blue"],
+            padding=[dp(12), dp(11), dp(12), dp(10)],
+        )
+        self.search_inp.bind(text=self._on_search)
+
+        self.sub_sp = Spinner(
+            text="All Subjects",
+            values=["All Subjects"],
+            size_hint_x=0.44,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            background_normal="",
+            background_down="",
+            background_color=ui_kit.COLORS["card"],
+            color=ui_kit.COLORS["text"],
+        )
+        self.sub_sp.bind(text=self._on_subject_filter)
+        filter_row.add_widget(self.search_inp)
+        filter_row.add_widget(self.sub_sp)
+        root.add_widget(filter_row)
+
+        # Scrollable notes list
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.list_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(14)],
+        )
+        self.list_box.bind(minimum_height=self.list_box.setter("height"))
+        scroll.add_widget(self.list_box)
+        root.add_widget(scroll)
+
+        self.add_widget(root)
+
+    def on_pre_enter(self):
+        sync_theme()
+        self.hdr.color = ui_kit.COLORS["text"]
+        self.sub_hdr.color = ui_kit.COLORS["subtext"]
+        self.search_inp.background_color = ui_kit.COLORS["card"]
+        self.search_inp.foreground_color = ui_kit.COLORS["text"]
+        self.search_inp.hint_text_color = ui_kit.COLORS["subtext"]
+        self.sub_sp.background_color = ui_kit.COLORS["card"]
+        self.sub_sp.color = ui_kit.COLORS["text"]
+        self._load_notes()
+
+    def _load_notes(self):
+        self.all_notes = []
+        subjects = ["All Subjects"]
+        conn = get_exam_conn()
+        if conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='Theory_Notes'"
+                ).fetchone()
+                if tbl:
+                    rows = conn.execute(
+                        "SELECT t.id, t.title, t.content, t.is_premium, c.name AS subject "
+                        "FROM Theory_Notes t "
+                        "LEFT JOIN Categories c ON t.cat_id = c.id "
+                        "ORDER BY c.name ASC, t.id DESC"
+                    ).fetchall()
+                    self.all_notes = [dict(r) for r in rows]
+                    seen = set()
+                    for n in self.all_notes:
+                        s = n.get("subject") or "General"
+                        if s not in seen:
+                            seen.add(s)
+                            subjects.append(s)
+            except Exception as e:
+                print(f"[TheoryNotesScreen] Load error: {e}")
+            finally:
+                conn.close()
+
+        self.sub_sp.values = subjects
+        if self.selected_subject not in subjects:
+            self.selected_subject = "All Subjects"
+            self.sub_sp.text = "All Subjects"
+        self._render_list()
+
+    def _on_search(self, instance, value):
+        self.search_query = (value or "").strip().lower()
+        self._render_list()
+
+    def _on_subject_filter(self, sp, txt):
+        self.selected_subject = txt or "All Subjects"
+        self._render_list()
+
+    def _render_list(self):
+        self.list_box.clear_widgets()
+        filtered = []
+        for n in self.all_notes:
+            subj = n.get("subject") or "General"
+            if self.selected_subject != "All Subjects" and subj != self.selected_subject:
+                continue
+            if self.search_query:
+                hay = f"{n.get('title', '')} {subj}".lower()
+                if self.search_query not in hay:
+                    continue
+            filtered.append(n)
+
+        cnt = len(filtered)
+        self.sub_hdr.text = f"{cnt} chapter{'s' if cnt != 1 else ''}  •  {self.selected_subject}"
+
+        if not filtered:
+            empty = ui_kit.ElevatedCard(
+                orientation="vertical",
+                size_hint_y=None,
+                height=dp(136),
+                padding=dp(18),
+                spacing=dp(8),
+                radius=dp(16),
+            )
+            badge = ui_kit.IconBadge(
+                icon=ui_kit.ICONS.get("book", "B"),
+                bg_color=ui_kit.COLORS["blue_soft"],
+                icon_color=ui_kit.COLORS["blue_dark"],
+                size=(dp(44), dp(44)),
+                pos_hint={"center_x": 0.5},
+            )
+            e_t = Label(
+                text="No Theory Notes Yet",
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="center",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(24),
+            )
+            e_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+            e_s = Label(
+                text="Add chapters from Master App -> Theory Notes Injector.",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
+                halign="center",
+                valign="top",
+            )
+            e_s.bind(size=lambda w, s: setattr(w, "text_size", s))
+            empty.add_widget(badge)
+            empty.add_widget(e_t)
+            empty.add_widget(e_s)
+            self.list_box.add_widget(empty)
+            return
+
+        for note in filtered:
+            subj = note.get("subject") or "General"
+            preview = (note.get("content") or "").replace("\n", " ").strip()[:85]
+            if len(note.get("content") or "") > 85:
+                preview += "..."
+
+            card = ui_kit.ElevatedCard(
+                orientation="horizontal",
+                size_hint_y=None,
+                height=dp(84),
+                padding=[dp(12), dp(10), dp(12), dp(10)],
+                spacing=dp(10),
+                radius=dp(16),
+            )
+            badge = ui_kit.IconBadge(
+                icon=ui_kit.ICONS.get("book", "B"),
+                bg_color=ui_kit.COLORS["blue_soft"],
+                icon_color=ui_kit.COLORS["blue_dark"],
+                size=(dp(44), dp(44)),
+            )
+            txt_col = BoxLayout(orientation="vertical", spacing=dp(2))
+            t_lbl = Label(
+                text=note.get("title", "Untitled"),
+                font_name=ui_kit.FONT_BOLD,
+                font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"],
+                halign="left",
+                valign="bottom",
+                shorten=True,
+                shorten_from="right",
+            )
+            t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            s_lbl = Label(
+                text=f"{subj}  •  {preview}",
+                font_name=ui_kit.FONT_REGULAR,
+                font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"],
+                halign="left",
+                valign="top",
+                shorten=True,
+                shorten_from="right",
+            )
+            s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            txt_col.add_widget(t_lbl)
+            txt_col.add_widget(s_lbl)
+
+            open_btn = ui_kit.PillButton(
+                text="Read",
+                size_hint_x=None,
+                width=dp(92),
+                height=dp(38),
+            )
+            open_btn.bind(on_release=lambda x, n=note: self._open_note(n))
+
+            card.add_widget(badge)
+            card.add_widget(txt_col)
+            card.add_widget(open_btn)
+            self.list_box.add_widget(card)
+
+    def _open_note(self, note):
+        reader = self.manager.get_screen("theory_reader")
+        reader.load_note(
+            title=note.get("title", "Theory Note"),
+            subject=note.get("subject") or "General",
+            content=note.get("content", ""),
+        )
+        goto(self.manager, "theory_reader", "left")
+
+class TheoryReaderScreen(Screen):
+    """Clean, Light & Dark Mode ready offline Theory Notes reader with font-size controls."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.font_sp = 15
+
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
+        )
+        self.card = root
+        self.card.refresh = lambda *a: None
+
+        # Top Bar
+        top = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(10), dp(8)],
+            spacing=dp(8),
+            radius=dp(16),
+        )
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
+        )
+        back_btn.bind(on_release=lambda x: goto(self.manager, "theory_notes", "right"))
+
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.hdr = Label(
+            text="Theory Reader",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        self.sub_lbl = Label(
+            text="SUBJECT",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["blue"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        self.sub_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+        title_col.add_widget(self.hdr)
+        title_col.add_widget(self.sub_lbl)
+
+        self.btn_sm = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="A-",
+            size_hint_x=None,
+            width=dp(46),
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(12),
+        )
+        self.btn_lg = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["blue_soft"],
+            fg_rgba=ui_kit.COLORS["blue_dark"],
+            text="A+",
+            size_hint_x=None,
+            width=dp(46),
+            font_size=ui_kit.METRICS["font_sub"],
+            radius=dp(12),
+        )
+        self.btn_sm.bind(on_release=lambda x: self._change_font(-2))
+        self.btn_lg.bind(on_release=lambda x: self._change_font(2))
+
+        top.add_widget(back_btn)
+        top.add_widget(title_col)
+        top.add_widget(self.btn_sm)
+        top.add_widget(self.btn_lg)
+        root.add_widget(top)
+
+        # Reading Paper Card
+        paper = ui_kit.ElevatedCard(
+            orientation="vertical",
+            padding=[dp(16), dp(14), dp(16), dp(14)],
+            radius=dp(16),
+        )
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(4))
+        self.body_lbl = Label(
+            text="",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=sp(self.font_sp),
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            line_height=1.35,
+        )
+        self.body_lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(24), dp(120))),
+        )
+        scroll.add_widget(self.body_lbl)
+        paper.add_widget(scroll)
+        root.add_widget(paper)
+
+        self.add_widget(root)
+
+    def on_pre_enter(self):
+        sync_theme()
+        self.hdr.color = ui_kit.COLORS["text"]
+        self.sub_lbl.color = ui_kit.COLORS["blue"]
+        self.body_lbl.color = ui_kit.COLORS["text"]
+        self.btn_sm.set_style(ui_kit.COLORS["bg"], ui_kit.COLORS["text"])
+        self.btn_lg.set_style(ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"])
+
+    def load_note(self, title, subject, content):
+        self.hdr.text = str(title or "Theory Reader")
+        self.sub_lbl.text = (subject or "General").upper()
+        self.body_lbl.text = content or ""
+
+    def _change_font(self, delta):
+        self.font_sp = max(12, min(24, self.font_sp + delta))
+        self.body_lbl.font_size = sp(self.font_sp)
+
 class AboutAuthorScreen(Screen):
+    """Modern ui_kit About Author & Platform Screen (Light & Dark Mode ready)."""
+
     AUTHOR_DETAILS = [
         ("Name", "Prabhjot Singh"),
         ("Age", "24"),
@@ -2980,56 +7114,92 @@ class AboutAuthorScreen(Screen):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        wrap = BoxLayout(padding=16)
-        self.card = GlassCard(orientation="vertical", padding=16, spacing=10)
-        bar, self.head = make_header("About Author", lambda x: goto(self.manager, "home", "right"))
-        self.card.add_widget(bar)
 
-        scroll = ScrollView()
-        body = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None)
-        body.bind(minimum_height=body.setter("height"))
-
-        self.sec1_hdr = Label(
-            text="[b]1. AUTHOR DETAILS[/b]",
-            markup=True, font_size=15, size_hint_y=None, height=26, halign="left"
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            spacing=dp(10),
         )
-        self.sec1_hdr.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
-        body.add_widget(self.sec1_hdr)
+        self.card = root
+        self.card.refresh = lambda *a: None
 
-        self.details_lbl = WrapLabel(
-            text="", markup=True, font_size=14, size_hint_y=None
+        # Top Bar
+        bar = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(58),
+            padding=[dp(10), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            radius=dp(16),
         )
-        body.add_widget(self.details_lbl)
-
-        copy_btn = ModernButton(
-            text="Copy Telegram Channel Link",
-            size_hint_y=None, height=40, bg_color=(0.14, 0.44, 0.72, 1)
+        back_btn = ui_kit.PillButton(
+            text="< Back",
+            size_hint_x=None,
+            width=dp(88),
+            height=dp(38),
         )
-        copy_btn.bind(on_press=self._copy_telegram)
-        body.add_widget(copy_btn)
+        back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
 
-        self.copy_status = Label(
-            text="", font_size=12, color=(0.1, 0.6, 0.25, 1), size_hint_y=None, height=20, halign="left"
+        title_col = BoxLayout(orientation="vertical", spacing=dp(1))
+        self.head = Label(
+            text="About Author",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h2"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
         )
-        self.copy_status.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
-        body.add_widget(self.copy_status)
+        self.head.bind(size=lambda w, s: setattr(w, "text_size", s))
 
-        self.sec2_hdr = Label(
-            text="[b]2. ABOUT THE AUTHOR & PLATFORM[/b]",
-            markup=True, font_size=15, size_hint_y=None, height=28, halign="left"
+        self.sub_head = Label(
+            text="RxBank: Pharma Quiz",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
         )
-        self.sec2_hdr.bind(size=lambda lbl, sz: setattr(lbl, "text_size", (sz[0], None)))
-        body.add_widget(self.sec2_hdr)
+        self.sub_head.bind(size=lambda w, s: setattr(w, "text_size", s))
 
-        self.bio_lbl = WrapLabel(
-            text=self.ABOUT_PARAGRAPH, font_size=14, size_hint_y=None
+        title_col.add_widget(self.head)
+        title_col.add_widget(self.sub_head)
+        bar.add_widget(back_btn)
+        bar.add_widget(title_col)
+        root.add_widget(bar)
+
+        # Scrollable Content
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, bar_width=dp(3))
+        self.body = BoxLayout(
+            orientation="vertical",
+            spacing=dp(12),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(16)],
         )
-        body.add_widget(self.bio_lbl)
+        self.body.bind(minimum_height=self.body.setter("height"))
+        scroll.add_widget(self.body)
+        root.add_widget(scroll)
 
-        scroll.add_widget(body)
-        self.card.add_widget(scroll)
-        wrap.add_widget(self.card)
-        self.add_widget(wrap)
+        self.add_widget(root)
+
+    def _wrap_lbl(self, text, font_size=None, bold=False, color=None):
+        lbl = Label(
+            text=text,
+            font_name=ui_kit.FONT_BOLD if bold else ui_kit.FONT_REGULAR,
+            font_size=font_size or ui_kit.METRICS["font_sub"],
+            color=color or ui_kit.COLORS["text"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+        )
+        lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (val, None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(22))),
+        )
+        return lbl
 
     def _copy_telegram(self, instance):
         link = "https://t.me/pharmacyquizzz"
@@ -3039,18 +7209,175 @@ class AboutAuthorScreen(Screen):
             pass
         if hasattr(self, "copy_status"):
             self.copy_status.text = f"Copied link: {link}"
+
     def on_pre_enter(self):
         sync_theme()
-        self.card.refresh()
-        self.head.color = THEME["text"]
-        self.sec1_hdr.color = THEME["text"]
-        self.sec2_hdr.color = THEME["text"]
-        self.details_lbl.color = THEME["text"]
-        self.bio_lbl.color = THEME["text"]
-        self.copy_status.text = ""
-        lines = [f"[b]{k}:[/b] {v}" for k, v in self.AUTHOR_DETAILS]
-        self.details_lbl.text = "\n".join(lines)
+        self.head.color = ui_kit.COLORS["text"]
+        self.sub_head.color = ui_kit.COLORS["subtext"]
+        self._build_body()
 
+    def _build_body(self):
+        self.body.clear_widgets()
+
+        # 1. Author Details Card
+        det_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(16),
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        det_card.bind(minimum_height=det_card.setter("height"))
+
+        hdr_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(48), spacing=dp(12))
+        badge = ui_kit.IconBadge(
+            icon=ui_kit.ICONS.get("profile", "P"),
+            bg_color=ui_kit.COLORS["blue_soft"],
+            icon_color=ui_kit.COLORS["blue_dark"],
+            size=(dp(44), dp(44)),
+        )
+        name_col = BoxLayout(orientation="vertical", spacing=dp(2))
+        n_lbl = Label(
+            text="Prabhjot Singh",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+        )
+        n_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        q_lbl = Label(
+            text="D.Pharm, B.Pharm  •  Creator",
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["blue"],
+            halign="left",
+            valign="top",
+        )
+        q_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        name_col.add_widget(n_lbl)
+        name_col.add_widget(q_lbl)
+        hdr_row.add_widget(badge)
+        hdr_row.add_widget(name_col)
+        det_card.add_widget(hdr_row)
+
+        for k, v in self.AUTHOR_DETAILS:
+            det_card.add_widget(
+                self._wrap_lbl(
+                    f"{k}:  {v}",
+                    font_size=ui_kit.METRICS["font_sub"],
+                    color=ui_kit.COLORS["text"],
+                )
+            )
+
+        copy_btn = ui_kit.PillButton(
+            text="Copy Telegram Channel Link",
+            size_hint_y=None,
+            height=dp(44),
+        )
+        copy_btn.bind(on_release=self._copy_telegram)
+        det_card.add_widget(copy_btn)
+
+        self.copy_status = Label(
+            text="",
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["success"],
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
+        )
+        self.copy_status.bind(size=lambda w, s: setattr(w, "text_size", s))
+        det_card.add_widget(self.copy_status)
+
+        self.body.add_widget(det_card)
+
+        # 2. About the Author & Platform Card
+        bio_card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(16),
+            spacing=dp(8),
+            radius=dp(16),
+        )
+        bio_card.bind(minimum_height=bio_card.setter("height"))
+        bio_card.add_widget(
+            self._wrap_lbl(
+                "ABOUT THE AUTHOR & PLATFORM",
+                font_size=ui_kit.METRICS["font_tiny"],
+                bold=True,
+                color=ui_kit.COLORS["blue"],
+            )
+        )
+        bio_card.add_widget(
+            self._wrap_lbl(
+                self.ABOUT_PARAGRAPH,
+                font_size=ui_kit.METRICS["font_sub"],
+                color=ui_kit.COLORS["text"],
+            )
+        )
+        self.body.add_widget(bio_card)
+
+class AppShell(BoxLayout):
+    """Persistent 3-tab shell hosting ScreenManager + FloatingBottomNav."""
+
+    NAV_SCREENS = {
+        "home": "home",
+        "subjects": "quiz",
+        "test_yourself": "quiz",
+        "leaderboard": "quiz",
+        "performance": "profile",
+        "saved_notes": "profile",
+        "about_author": "profile",
+    }
+
+    def __init__(self, sm, **kwargs):
+        super().__init__(orientation="vertical", **kwargs)
+        self.sm = sm
+        self.add_widget(self.sm)
+
+        self.nav_wrap = BoxLayout(
+            size_hint_y=None,
+            height=0,
+            opacity=0,
+            padding=[dp(14), dp(4), dp(14), dp(10)],
+        )
+        self.nav = ui_kit.FloatingBottomNav(on_tab_change=self._on_tab_change)
+        self.nav_wrap.add_widget(self.nav)
+        self.add_widget(self.nav_wrap)
+
+        self.sm.bind(current=self._on_screen_change)
+        self._on_screen_change(self.sm, self.sm.current)
+
+    def get_screen(self, name):
+        return self.sm.get_screen(name)
+
+    def _on_tab_change(self, tab_key):
+        target_map = {
+            "home": "home",
+            "quiz": "subjects",
+            "profile": "performance",
+        }
+        target = target_map.get(tab_key, "home")
+        if self.sm.current != target:
+            self.sm.current = target
+
+    def _on_screen_change(self, instance, screen_name):
+        tab = self.NAV_SCREENS.get(screen_name)
+        if tab:
+            self.nav.active_tab = tab
+            self.nav_wrap.height = ui_kit.METRICS["h_nav"] + dp(14)
+            self.nav_wrap.opacity = 1
+            self.nav_wrap.disabled = False
+            if self.nav_wrap.parent is None:
+                self.add_widget(self.nav_wrap)
+        else:
+            self.nav_wrap.height = 0
+            self.nav_wrap.opacity = 0
+            self.nav_wrap.disabled = True
+            if self.nav_wrap.parent is self:
+                self.remove_widget(self.nav_wrap)
 
 class StudentApp(App):
     def build(self):
@@ -3072,6 +7399,10 @@ class StudentApp(App):
         EXAM_DB_PATH = _resolve_exam_db_path(self)
         init_user_db()
         sync_theme()
+        Clock.schedule_once(lambda dt: sync_pending_offline_data_async(), 2.5)
+        ui_kit.register_fonts()
+        ui_kit.install_crash_shield()
+        Window.clearcolor = ui_kit.COLORS["bg"]
         sm = ScreenManager()
         sm.add_widget(SplashScreen(name="splash", target_screen="home", delay_sec=1.5))
         for cls, name in (
@@ -3087,11 +7418,22 @@ class StudentApp(App):
             (MistakesScreen, "mistakes"),
             (PerformanceScreen, "performance"),
             (LeaderboardScreen, "leaderboard"),
+            (TheoryNotesScreen, "theory_notes"),
+            (TheoryReaderScreen, "theory_reader"),
             (AboutAuthorScreen, "about_author")
         ):
             sm.add_widget(cls(name=name))
         sm.current = "splash"
-        return sm
+        self.sm = sm
+        from kivy.core.window import Window as _Win
+        def _on_hardware_back(window, key, *args):
+            if key == 27:
+                sm_ref = getattr(self, "sm", None) or getattr(self, "manager", None)
+                if sm_ref is not None:
+                    return go_back(sm_ref)
+            return False
+        _Win.bind(on_keyboard=_on_hardware_back)
+        return AppShell(sm)
 
     def _enable_flag_secure(self):
         if "ANDROID_ARGUMENT" not in os.environ:
