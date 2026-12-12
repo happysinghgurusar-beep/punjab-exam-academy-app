@@ -197,6 +197,8 @@ class ElevatedCard(BoxLayout):
         kwargs.setdefault("orientation", "vertical")
         kwargs.setdefault("padding", METRICS["pad_card"])
         kwargs.setdefault("spacing", METRICS["gap_sm"])
+        kwargs.setdefault("bg_color", list(COLORS["card"]))
+        kwargs.setdefault("border_color", list(COLORS["card_border"]))
         super().__init__(**kwargs)
 
         with self.canvas.before:
@@ -743,14 +745,32 @@ def _recolor_canvas_group(canvas_obj, old_pal, new_pal, keys):
         pass
 
 
-def _refresh_widget_tree(widget, old_pal, new_pal, in_hero=False):
+def _refresh_widget_tree(widget, old_pal, new_pal, in_hero=False, _visited=None):
     if widget is None:
         return
+    if _visited is None:
+        _visited = set()
+    wid = id(widget)
+    if wid in _visited:
+        return
+    _visited.add(wid)
+
     cls_name = widget.__class__.__name__
     is_hero = in_hero or (cls_name == "HeroCard")
 
     if not is_hero:
         bg_keys = ("card", "surface", "card_border", "bg", "lime_soft", "blue_soft", "success_soft", "danger_soft", "warning_soft")
+        for prop_name in ("bg_color", "border_color", "track_color"):
+            if hasattr(widget, prop_name):
+                try:
+                    cur_p = tuple(getattr(widget, prop_name))
+                    for k in bg_keys:
+                        if k in old_pal and _rgba_close(cur_p, old_pal[k]):
+                            setattr(widget, prop_name, list(new_pal[k]))
+                            break
+                except Exception:
+                    pass
+
         _recolor_canvas_group(getattr(widget, "canvas", None).before if getattr(widget, "canvas", None) else None, old_pal, new_pal, bg_keys)
         _recolor_canvas_group(getattr(widget, "canvas", None), old_pal, new_pal, ("card_border",))
 
@@ -775,7 +795,10 @@ def _refresh_widget_tree(widget, old_pal, new_pal, in_hero=False):
                 pass
 
     for child in getattr(widget, "children", []):
-        _refresh_widget_tree(child, old_pal, new_pal, in_hero=is_hero)
+        _refresh_widget_tree(child, old_pal, new_pal, in_hero=is_hero, _visited=_visited)
+
+    for scr in getattr(widget, "screens", []):
+        _refresh_widget_tree(scr, old_pal, new_pal, in_hero=is_hero, _visited=_visited)
 
 
 def apply_theme(is_dark, root_widget=None):

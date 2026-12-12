@@ -47,19 +47,19 @@ _SHARED_EXAM_DB = "/storage/emulated/0/Download/exam_bank.db"
 
 
 def _resolve_exam_db_path(app=None):
-    if os.path.exists(_SHARED_EXAM_DB):
-        return _SHARED_EXAM_DB
     if "ANDROID_ARGUMENT" in os.environ:
         running = app if app is not None else App.get_running_app()
         if running is not None and getattr(running, "user_data_dir", None):
             return os.path.join(running.user_data_dir, "exam_bank.db")
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_bank.db")
-    return _SHARED_EXAM_DB
+    if os.path.exists(_SHARED_EXAM_DB):
+        return _SHARED_EXAM_DB
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_bank.db")
 
 
 EXAM_DB_PATH = _resolve_exam_db_path()
 USER_DB_PATH = os.path.join(_resolve_db_dir(), "user_data.db")
-CRASH_LOG_PATH = "/storage/emulated/0/Download/student_crash_log.txt"
+CRASH_LOG_PATH = os.path.join(_resolve_db_dir(), "student_crash_log.txt")
 
 SECONDS_PER_QUESTION = 45
 NEG_MARK_PENALTY = 0.25
@@ -1016,7 +1016,7 @@ class WrapLabel(Label):
 
 def make_header(title, on_back):
     bar = BoxLayout(size_hint_y=None, height=48, spacing=10)
-    btn = ModernButton(text="< Back", size_hint_x=0.26, bg_color=(0.42, 0.44, 0.5, 1))
+    btn = ModernButton(text="< Back", size_hint_x=0.30, bg_color=(0.42, 0.44, 0.5, 1))
     btn.bind(on_press=on_back)
     lbl = Label(text=f"[b]{title}[/b]", markup=True, font_size=19, color=THEME["text"])
     bar.add_widget(btn)
@@ -1441,10 +1441,10 @@ class HomeScreen(Screen):
         for idx, (cat_id, cat_name) in enumerate(items):
             ic, bg_c, ic_c, bar_c = styles[idx % len(styles)]
             card = _ClickableCard(
-                padding=dp(14),
-                spacing=dp(8),
+                padding=dp(12),
+                spacing=dp(6),
                 size_hint_y=None,
-                height=dp(156),
+                height=dp(170),
             )
             badge_row = BoxLayout(size_hint_y=None, height=dp(46))
             badge_row.add_widget(Widget())
@@ -1454,14 +1454,14 @@ class HomeScreen(Screen):
             t_lbl = Label(
                 text=cat_name,
                 font_name=ui_kit.FONT_BOLD,
-                font_size=ui_kit.METRICS["font_h3"],
+                font_size=ui_kit.METRICS["font_sub"],
                 color=ui_kit.COLORS["text"],
                 halign="center",
                 valign="middle",
-                shorten=True,
-                shorten_from="right",
+                line_height=1.1,
+                max_lines=3,
                 size_hint_y=None,
-                height=dp(24),
+                height=dp(44),
             )
             t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
 
@@ -1914,10 +1914,10 @@ class SubjectsScreen(Screen):
         for idx, (cat_id, cat_name, is_prem) in enumerate(items):
             ic, bg_c, ic_c, bar_c = styles[idx % len(styles)]
             card = _ClickableCard(
-                padding=dp(14),
-                spacing=dp(6),
+                padding=dp(12),
+                spacing=dp(5),
                 size_hint_y=None,
-                height=dp(142),
+                height=dp(160),
             )
             badge_row = BoxLayout(size_hint_y=None, height=dp(42))
             badge_row.add_widget(Widget())
@@ -1928,14 +1928,14 @@ class SubjectsScreen(Screen):
             t_lbl = Label(
                 text=f"{cat_name}{tag}",
                 font_name=ui_kit.FONT_BOLD,
-                font_size=ui_kit.METRICS["font_h3"],
+                font_size=ui_kit.METRICS["font_sub"],
                 color=ui_kit.COLORS["text"],
                 halign="center",
                 valign="middle",
-                shorten=True,
-                shorten_from="right",
+                line_height=1.1,
+                max_lines=3,
                 size_hint_y=None,
-                height=dp(24),
+                height=dp(44),
             )
             t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
 
@@ -1995,7 +1995,7 @@ class SavedNotesScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
@@ -2188,7 +2188,7 @@ class NotesReaderScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: goto(self.manager, "saved_notes", "right"))
@@ -2427,7 +2427,7 @@ class BrowserScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=self.go_back)
@@ -2667,7 +2667,7 @@ class BrowserScreen(Screen):
         )
         goto(self.manager, "quiz", "left")
 
-REPORTS_DB_PATH = "/storage/emulated/0/Download/reported_mcqs.db"
+REPORTS_DB_PATH = os.path.join(_resolve_db_dir(), "reported_mcqs.db")
 REPORT_REASONS = [
     "Wrong Answer",
     "Wrong Question",
@@ -2974,7 +2974,7 @@ class TestYourselfScreen(Screen):
         self.back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(86),
+            width=dp(92),
             height=dp(38),
         )
         self.back_btn.bind(on_release=self._on_back_press)
@@ -5281,7 +5281,7 @@ class ReviewScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: goto(self.manager, "result", "right"))
@@ -5538,7 +5538,7 @@ class MistakesScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
@@ -6407,7 +6407,7 @@ class LeaderboardScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
@@ -6696,7 +6696,7 @@ class TheoryNotesScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: go_back(self.manager, fallback=self.back_screen))
@@ -6986,7 +6986,7 @@ class TheoryReaderScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: goto(self.manager, "theory_notes", "right"))
@@ -7135,7 +7135,7 @@ class AboutAuthorScreen(Screen):
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(92),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: go_back(self.manager, fallback="home"))
@@ -7387,10 +7387,12 @@ class StudentApp(App):
             return TextInput(text="CRASH LOG:\n\n" + traceback.format_exc(), readonly=True, font_size="12sp")
 
     def _real_build(self):
-        global EXAM_DB_PATH, USER_DB_PATH
+        global EXAM_DB_PATH, USER_DB_PATH, REPORTS_DB_PATH, CRASH_LOG_PATH
         if "ANDROID_ARGUMENT" in os.environ:
             os.makedirs(self.user_data_dir, exist_ok=True)
             USER_DB_PATH = os.path.join(self.user_data_dir, "user_data.db")
+            REPORTS_DB_PATH = os.path.join(self.user_data_dir, "reported_mcqs.db")
+            CRASH_LOG_PATH = os.path.join(self.user_data_dir, "student_crash_log.txt")
             local_app_db = os.path.join(self.user_data_dir, "exam_bank.db")
             bundled_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_bank.db")
             if not os.path.exists(local_app_db) and os.path.exists(bundled_db):
