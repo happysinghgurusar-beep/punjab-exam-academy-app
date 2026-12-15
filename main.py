@@ -425,7 +425,7 @@ def open_profile_popup(on_saved=None):
             halign="left",
             valign="middle",
             size_hint_y=None,
-            height=dp(28),
+            height=dp(34),
         )
         hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
 
@@ -440,6 +440,7 @@ def open_profile_popup(on_saved=None):
             height=dp(20),
         )
         sub.bind(size=lambda w, s: setattr(w, "text_size", s))
+        card.add_widget(Widget(size_hint_y=None, height=dp(10)))
         card.add_widget(hdr)
         card.add_widget(sub)
 
@@ -1029,6 +1030,390 @@ class _ClickableBadge(ButtonBehavior, ui_kit.IconBadge):
     pass
 
 
+
+# ==============================================================================
+# 17-AVATAR SYSTEM (10 FREE + 5 XP REWARDS + 2 OWNER VIP)
+# ==============================================================================
+from kivy.uix.image import Image as _AvatarImage
+from kivy.uix.floatlayout import FloatLayout as _AvatarFloat
+from kivy.uix.anchorlayout import AnchorLayout
+
+OWNER_USERNAMES = {"rx_prabhjot", "rx_prabhjotsingh"}
+
+AVATAR_CATALOG = [
+    # 10 Free Starter Medical Avatars
+    {"id": "free_stethoscope", "label": "Stethoscope", "tier": "free", "xp": 0},
+    {"id": "free_thermometer", "label": "Thermometer", "tier": "free", "xp": 0},
+    {"id": "free_capsule",     "label": "Capsule",     "tier": "free", "xp": 0},
+    {"id": "free_cross",       "label": "First-Aid",   "tier": "free", "xp": 0},
+    {"id": "free_syringe",     "label": "Syringe",     "tier": "free", "xp": 0},
+    {"id": "free_heartbeat",   "label": "ECG Pulse",   "tier": "free", "xp": 0},
+    {"id": "free_pill_bottle", "label": "Pill Bottle", "tier": "free", "xp": 0},
+    {"id": "free_mask",        "label": "Med Mask",    "tier": "free", "xp": 0},
+    {"id": "free_dna",         "label": "DNA Helix",   "tier": "free", "xp": 0},
+    {"id": "free_leaf",        "label": "Herbal Leaf", "tier": "free", "xp": 0},
+    # 5 XP-Unlocked Premium Pharmacy Avatars
+    {"id": "xp_rx_crest",      "label": "Golden Rx",      "tier": "xp", "xp": 500},
+    {"id": "xp_mortar_pestle", "label": "Mortar & Pestle","tier": "xp", "xp": 1000},
+    {"id": "xp_flask",         "label": "Chem Flask",     "tier": "xp", "xp": 1500},
+    {"id": "xp_microscope",    "label": "Microscope",     "tier": "xp", "xp": 2500},
+    {"id": "xp_topper",        "label": "Pharma Topper",  "tier": "xp", "xp": 5000},
+    # 2 Owner-Exclusive VIP Badges
+    {"id": "owner_crown_rx",   "label": "Founder Rx",     "tier": "owner", "xp": 0},
+    {"id": "owner_caduceus",   "label": "Grand Caduceus", "tier": "owner", "xp": 0},
+]
+
+def _avatar_png_path(avatar_id):
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    p = os.path.join(base_dir, "icons", "avatars", f"{avatar_id}.png")
+    if os.path.exists(p):
+        return p
+    dl_p = os.path.join("/storage/emulated/0/Download/icons/avatars", f"{avatar_id}.png")
+    return dl_p if os.path.exists(dl_p) else ""
+
+def _current_username_clean():
+    try:
+        prof = get_user_profile() or {}
+        u = (prof.get("username") or "").strip().lstrip("@").lower()
+        return u
+    except Exception:
+        return ""
+
+def _current_user_xp():
+    try:
+        return int(get_app_setting("user_xp", "0") or 0)
+    except Exception:
+        return 0
+
+from datetime import date as _xp_date
+
+def _init_xp_tables(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS XP_Question_Log (
+            question_id INTEGER PRIMARY KEY,
+            earned_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS XP_Quiz_Log (
+            quiz_key TEXT PRIMARY KEY,
+            first_done INTEGER DEFAULT 0,
+            last_reattempt_date TEXT DEFAULT ''
+        )
+    """)
+
+def _newly_unlocked_avatars(old_xp, new_xp):
+    unlocked = []
+    for av in AVATAR_CATALOG:
+        if av.get("tier") == "xp":
+            req = int(av.get("xp", 0))
+            if old_xp < req <= new_xp:
+                unlocked.append(av["label"])
+    return unlocked
+
+def add_user_xp(delta):
+    old_xp = _current_user_xp()
+    delta = max(0, int(delta))
+    new_xp = old_xp + delta
+    if delta > 0:
+        set_app_setting("user_xp", str(new_xp))
+        sync_leaderboard_async("xp")
+    return new_xp, _newly_unlocked_avatars(old_xp, new_xp)
+
+# ==============================================================================
+# LEADERBOARD-READY FUTURE HOOK (Paste endpoint URL when backend is live)
+# ==============================================================================
+LEADERBOARD_SYNC_URL = ""  # e.g., "https://your-api.pythonanywhere.com/api/leaderboard/sync"
+
+def get_leaderboard_payload():
+    try:
+        prof = get_user_profile() or {}
+    except Exception:
+        prof = {}
+    return {
+        "username": _current_username_clean(),
+        "display_name": (prof.get("display_name") or prof.get("username") or "Student").strip(),
+        "avatar_id": get_selected_avatar_id(),
+        "xp": _current_user_xp(),
+        "updated_at": _xp_date.today().isoformat(),
+    }
+
+def sync_leaderboard_async(reason="xp"):
+    set_app_setting("leaderboard_dirty", "1")
+    url = (LEADERBOARD_SYNC_URL or "").strip()
+    if not url:
+        return  # Inactive until backend URL is configured
+
+    payload = get_leaderboard_payload()
+    if not payload.get("username"):
+        return
+
+    def _worker():
+        try:
+            import json as _lb_json
+            import urllib.request as _lb_req
+            req = _lb_req.Request(
+                url,
+                data=_lb_json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _lb_req.urlopen(req, timeout=6) as resp:
+                if 200 <= getattr(resp, "status", 200) < 300:
+                    set_app_setting("leaderboard_dirty", "0")
+        except Exception:
+            pass  # Stay offline-safe; remains marked dirty for next sync
+
+    try:
+        import threading as _lb_threading
+        _lb_threading.Thread(target=_worker, daemon=True).start()
+    except Exception:
+        pass
+
+
+def award_daily_login_xp():
+    today = _xp_date.today().isoformat()
+    last = get_app_setting("last_login_xp_date", "")
+    if last == today:
+        return 0, _current_user_xp(), []
+    set_app_setting("last_login_xp_date", today)
+    new_xp, unlocked = add_user_xp(10)
+    return 10, new_xp, unlocked
+
+def award_quiz_xp(quiz_key, correct_qids, score_pct):
+    today = _xp_date.today().isoformat()
+    mcq_xp = 0
+    quiz_xp = 0
+    try:
+        conn = sqlite3.connect(USER_DB_PATH)
+        try:
+            _init_xp_tables(conn)
+            # 1. +2 XP per newly mastered MCQ (lifetime cap of 1 payout per question_id)
+            unique_qids = sorted({int(q) for q in (correct_qids or []) if q})
+            for qid in unique_qids:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO XP_Question_Log (question_id, earned_at) VALUES (?, ?)",
+                    (qid, today),
+                )
+                if cur.rowcount == 1:
+                    mcq_xp += 2
+
+            # 2. +30 XP first quiz completion; +10 XP repeat (once/day, >= 50% score)
+            qkey = (quiz_key or "general").strip().lower()
+            row = conn.execute(
+                "SELECT first_done, last_reattempt_date FROM XP_Quiz_Log WHERE quiz_key = ?",
+                (qkey,),
+            ).fetchone()
+
+            if not row or int(row[0] or 0) == 0:
+                quiz_xp = 30
+                conn.execute(
+                    "INSERT INTO XP_Quiz_Log (quiz_key, first_done, last_reattempt_date) VALUES (?, 1, ?) "
+                    "ON CONFLICT(quiz_key) DO UPDATE SET first_done=1, last_reattempt_date=excluded.last_reattempt_date",
+                    (qkey, today),
+                )
+            else:
+                last_rep = (row[1] or "").strip()
+                if score_pct >= 50.0 and last_rep != today:
+                    quiz_xp = 10
+                    conn.execute(
+                        "UPDATE XP_Quiz_Log SET last_reattempt_date = ? WHERE quiz_key = ?",
+                        (today, qkey),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+    gained = mcq_xp + quiz_xp
+    total_xp, unlocked = add_user_xp(gained)
+    return {
+        "gained": gained,
+        "mcq_xp": mcq_xp,
+        "quiz_xp": quiz_xp,
+        "total_xp": total_xp,
+        "unlocked": unlocked,
+    }
+
+
+def is_avatar_unlocked(av_meta):
+    tier = av_meta.get("tier", "free")
+    if tier == "free":
+        return True, ""
+    if tier == "owner":
+        if _current_username_clean() in OWNER_USERNAMES:
+            return True, ""
+        return False, "Owner Only"
+    if tier == "xp":
+        req = int(av_meta.get("xp", 0))
+        if _current_user_xp() >= req:
+            return True, ""
+        return False, f"{req} XP"
+    return False, "Locked"
+
+def get_selected_avatar_id():
+    saved = get_app_setting("user_avatar", "free_stethoscope") or "free_stethoscope"
+    for item in AVATAR_CATALOG:
+        if item["id"] == saved:
+            ok, _ = is_avatar_unlocked(item)
+            return saved if ok else "free_stethoscope"
+    return "free_stethoscope"
+
+
+class AvatarButton(ButtonBehavior, _AvatarFloat):
+    def __init__(self, avatar_id=None, badge_size=dp(44), **kwargs):
+        super().__init__(
+            size_hint=(None, None),
+            size=(badge_size, badge_size),
+            **kwargs,
+        )
+        self._badge_size = badge_size
+        self._img = _AvatarImage(
+            size_hint=(1, 1),
+            pos_hint={"center_x": 0.5, "center_y": 0.5},
+            allow_stretch=True,
+            keep_ratio=True,
+        )
+        self._fallback = ui_kit.IconBadge(
+            icon="person",
+            bg_color=ui_kit.COLORS["lime_soft"],
+            icon_color=ui_kit.COLORS["lime_dark"],
+            badge_size=badge_size,
+            pos_hint={"center_x": 0.5, "center_y": 0.5},
+        )
+        self.add_widget(self._fallback)
+        self.add_widget(self._img)
+        self.set_avatar(avatar_id or get_selected_avatar_id())
+
+    def set_avatar(self, avatar_id):
+        png = _avatar_png_path(avatar_id)
+        if png:
+            self._img.source = png
+            self._img.opacity = 1
+            self._fallback.opacity = 0
+        else:
+            self._img.opacity = 0
+            self._fallback.opacity = 1
+
+
+def open_avatar_picker(on_selected=None):
+    cur_id = get_selected_avatar_id()
+    cur_xp = _current_user_xp()
+
+    body = BoxLayout(orientation="vertical", spacing=dp(8), padding=[dp(8), dp(8), dp(8), dp(8)])
+
+    status_lbl = Label(
+        text=f"Tap any unlocked avatar to apply  |  Your XP: {cur_xp}",
+        font_name=ui_kit.FONT_REGULAR,
+        font_size=ui_kit.METRICS["font_tiny"],
+        color=ui_kit.COLORS["subtext"],
+        size_hint_y=None,
+        height=dp(22),
+        halign="center",
+        valign="middle",
+    )
+    status_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+
+    scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+    inner = BoxLayout(orientation="vertical", spacing=dp(12), size_hint_y=None, padding=[dp(4), dp(4), dp(4), dp(8)])
+    inner.bind(minimum_height=inner.setter("height"))
+
+    popup = ui_kit.SafePopup(
+        title="Choose Your Avatar",
+        content=body,
+        size_hint=(0.94, 0.82),
+    )
+
+    sections = [
+        ("Starter Medical (Free)", "free", 5),
+        ("XP Pharmacy Rewards", "xp", 5),
+        ("Owner Exclusive VIP", "owner", 2),
+    ]
+
+    for sec_title, tier_key, cols in sections:
+        items = [a for a in AVATAR_CATALOG if a["tier"] == tier_key]
+        sec_hdr = Label(
+            text=sec_title,
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_sub"],
+            color=ui_kit.COLORS["text"],
+            size_hint_y=None,
+            height=dp(24),
+            halign="left",
+            valign="middle",
+        )
+        sec_hdr.bind(size=lambda w, s: setattr(w, "text_size", s))
+        inner.add_widget(sec_hdr)
+
+        rows_needed = (len(items) + cols - 1) // cols
+        cell_h = dp(84) if tier_key != "owner" else dp(96)
+        grid = GridLayout(
+            cols=cols,
+            spacing=dp(8),
+            size_hint_y=None,
+            height=rows_needed * cell_h + max(0, rows_needed - 1) * dp(8),
+        )
+
+        for av in items:
+            unlocked, lock_txt = is_avatar_unlocked(av)
+            is_sel = (av["id"] == cur_id)
+
+            cell = BoxLayout(orientation="vertical", spacing=dp(3), size_hint_y=None, height=cell_h)
+            av_sz = dp(52) if tier_key != "owner" else dp(64)
+            btn_wrap = AnchorLayout(anchor_x="center", anchor_y="center", size_hint_y=None, height=av_sz + dp(4))
+            av_btn = AvatarButton(avatar_id=av["id"], badge_size=av_sz)
+            av_btn.opacity = 1.0 if unlocked else 0.38
+
+            def _make_cb(meta=av, ok=unlocked, ltxt=lock_txt):
+                def _cb(*_):
+                    if not ok:
+                        if meta["tier"] == "owner":
+                            status_lbl.text = "Reserved for RxBank Founders (rx_prabhjot / rx_prabhjotsingh)"
+                        else:
+                            status_lbl.text = f"Locked: Earn {ltxt} to unlock {meta['label']}"
+                        status_lbl.color = ui_kit.COLORS["danger"]
+                        return
+                    set_app_setting("user_avatar", meta["id"])
+                    sync_leaderboard_async("avatar")
+                    popup.dismiss()
+                    if callable(on_selected):
+                        on_selected(meta["id"])
+                return _cb
+
+            av_btn.bind(on_release=_make_cb())
+            btn_wrap.add_widget(av_btn)
+            cell.add_widget(btn_wrap)
+
+            sub_txt = ("Active" if is_sel else av["label"]) if unlocked else lock_txt
+            sub_col = ui_kit.COLORS["lime_dark"] if is_sel else (ui_kit.COLORS["subtext"] if unlocked else ui_kit.COLORS["danger"])
+            lbl = Label(
+                text=sub_txt,
+                font_name=ui_kit.FONT_BOLD if (is_sel or not unlocked) else ui_kit.FONT_REGULAR,
+                font_size=dp(10),
+                color=sub_col,
+                size_hint_y=None,
+                height=dp(22),
+                halign="center",
+                valign="top",
+                shorten=True,
+                shorten_from="right",
+            )
+            lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            cell.add_widget(lbl)
+            grid.add_widget(cell)
+
+        inner.add_widget(grid)
+
+    scroll.add_widget(inner)
+    body.add_widget(status_lbl)
+    body.add_widget(scroll)
+
+    close_btn = ui_kit.PillButton(text="Close", size_hint_y=None, height=dp(40))
+    close_btn.bind(on_release=lambda *_: popup.dismiss())
+    body.add_widget(close_btn)
+    popup.open()
+
 class _ClickableCard(ButtonBehavior, ui_kit.ElevatedCard):
     pass
 
@@ -1088,17 +1473,12 @@ class HomeScreen(Screen):
         )
         sync_btn.bind(on_release=self.sync_db)
 
-        prof_btn = _ClickableBadge(
-            icon="profile",
-            bg_color=ui_kit.COLORS["lime_soft"],
-            icon_color=ui_kit.COLORS["lime_dark"],
-            badge_size=dp(42),
-        )
-        prof_btn.bind(on_release=lambda *_: goto(self.manager, "performance", "left"))
+        self.home_avatar_btn = AvatarButton(badge_size=dp(44))
+        self.home_avatar_btn.bind(on_release=lambda *_: goto(self.manager, "performance", "left"))
 
         header.add_widget(title_box)
         header.add_widget(sync_btn)
-        header.add_widget(prof_btn)
+        header.add_widget(self.home_avatar_btn)
         self.content.add_widget(header)
 
         # Compact Sync Status line (auto-hides when empty)
@@ -1327,7 +1707,18 @@ class HomeScreen(Screen):
         self.add_widget(root)
 
     def on_pre_enter(self, *args):
-        # 1. Greeting from user profile
+        # 1. Greeting, avatar & daily login XP
+        try:
+            if hasattr(self, "home_avatar_btn"):
+                self.home_avatar_btn.set_avatar(get_selected_avatar_id())
+            login_gained, total_xp, _ = award_daily_login_xp()
+            if hasattr(self, "sub_greeting_lbl"):
+                if login_gained > 0:
+                    self.sub_greeting_lbl.text = f"+{login_gained} XP Daily Login!  •  Total: {total_xp} XP"
+                else:
+                    self.sub_greeting_lbl.text = f"Ready to ace your next quiz?  •  {total_xp} XP"
+        except Exception:
+            pass
         try:
             prof = get_user_profile()
             name = (prof.get("display_name") or prof.get("username") or "Student").strip()
@@ -2994,7 +3385,7 @@ class TestYourselfScreen(Screen):
         self.stats_nav_btn = ui_kit.PillButton(
             text="Stats",
             size_hint_x=None,
-            width=dp(88),
+            width=dp(108),
             height=dp(38),
         )
         self.stats_nav_btn.bind(on_release=self._toggle_stats_view)
@@ -3240,6 +3631,34 @@ class TestYourselfScreen(Screen):
                 )
             )
         else:
+            all_visible_tids = [
+                t["topic_id"]
+                for cid in sorted(self.selected_cat_ids)
+                for t in topics_by_cat.get(cid, [])
+            ]
+            t_act_row = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(8))
+            t_all_btn = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["lime_soft"],
+                fg_rgba=ui_kit.COLORS["lime_dark"],
+                text="Select All Topics",
+                size_hint_y=None,
+                height=dp(34),
+                font_size=ui_kit.METRICS["font_tiny"],
+            )
+            t_all_btn.bind(on_release=lambda *_, tids=all_visible_tids: self._select_all_topics(tids))
+            t_clr_btn = _ChipBtn(
+                bg_rgba=ui_kit.COLORS["bg"],
+                fg_rgba=ui_kit.COLORS["subtext"],
+                text="Clear Topics",
+                size_hint_y=None,
+                height=dp(34),
+                font_size=ui_kit.METRICS["font_tiny"],
+            )
+            t_clr_btn.bind(on_release=lambda *_: self._clear_all_topics())
+            t_act_row.add_widget(t_all_btn)
+            t_act_row.add_widget(t_clr_btn)
+            top_card.add_widget(t_act_row)
+
             for cid in sorted(self.selected_cat_ids):
                 for t in topics_by_cat.get(cid, []):
                     tid = t["topic_id"]
@@ -3340,6 +3759,16 @@ class TestYourselfScreen(Screen):
         start_btn.bind(on_release=self._start_custom_test)
         self.body_box.add_widget(start_btn)
 
+    def _select_all_topics(self, topic_ids):
+        self.selected_topic_ids = set(topic_ids)
+        if hasattr(self, "_render_builder"):
+            self._render_builder()
+
+    def _clear_all_topics(self):
+        self.selected_topic_ids = set()
+        if hasattr(self, "_render_builder"):
+            self._render_builder()
+
     def _select_all_subjects(self, cats):
         all_ids = {c["id"] for c in cats}
         if self.selected_cat_ids == all_ids:
@@ -3417,8 +3846,28 @@ class TestYourselfScreen(Screen):
 
         requested = max(20, min(100, int(self.target_q_count)))
         actual_limit = min(requested, len(pool))
-        random.shuffle(pool)
-        self.test_questions = pool[:actual_limit]
+
+        # Balanced round-robin sampling across all selected subjects, then full shuffle
+        by_subj = {}
+        for q in pool:
+            by_subj.setdefault(q.get("cat_name") or "General", []).append(q)
+        subj_keys = list(by_subj.keys())
+        random.shuffle(subj_keys)
+        for k in subj_keys:
+            random.shuffle(by_subj[k])
+
+        picked = []
+        while len(picked) < actual_limit:
+            added_any = False
+            for k in subj_keys:
+                if by_subj[k] and len(picked) < actual_limit:
+                    picked.append(by_subj[k].pop())
+                    added_any = True
+            if not added_any:
+                break
+
+        random.shuffle(picked)
+        self.test_questions = picked
 
         self.test_requested = requested
         self.test_index = 0
@@ -3444,6 +3893,9 @@ class TestYourselfScreen(Screen):
 
     def _render_test_question(self):
         self.body_box.clear_widgets()
+        if hasattr(self, "body_scroll"):
+            self.body_scroll.scroll_y = 1.0
+            Clock.schedule_once(lambda *_: setattr(self.body_scroll, "scroll_y", 1.0), 0)
         total_q = len(self.test_questions)
         q = self.test_questions[self.test_index]
         self.test_answered = False
@@ -5080,7 +5532,18 @@ class ResultScreen(Screen):
         self.hdr.text = f"[b]{topic_name}[/b]"
         self.score_lbl.text = f"[b]{final_score:.2f} / {total}[/b]"
         neg_txt = f"Neg (-{NEG_MARK_PENALTY}): -{penalty:.2f}" if neg_marking else "Neg Marking: OFF"
-        self.detail_lbl.text = f"Accuracy: [b]{acc:.1f}%[/b]  •  Time: [b]{mins:02d}:{secs:02d}[/b]  •  {neg_txt}"
+        quiz_key = f"ssid_{self.ssid}" if self.ssid else f"topic_{self.topic_name.strip().lower()}"
+        correct_qids = [
+            x["question"]["id"]
+            for x in session_log
+            if x.get("status") == "right" and x.get("question") and x["question"].get("id")
+        ]
+        score_pct = (right / total * 100.0) if total > 0 else 0.0
+        xp_info = award_quiz_xp(quiz_key, correct_qids, score_pct)
+        xp_line = f"\n[b]+{xp_info['gained']} XP[/b] (MCQs: +{xp_info['mcq_xp']}, Quiz: +{xp_info['quiz_xp']})  •  Total: [b]{xp_info['total_xp']} XP[/b]"
+        if xp_info["unlocked"]:
+            xp_line += f"  •  [b]Unlocked: {', '.join(xp_info['unlocked'])}![/b]"
+        self.detail_lbl.text = f"Accuracy: [b]{acc:.1f}%[/b]  •  Time: [b]{mins:02d}:{secs:02d}[/b]  •  {neg_txt}" + xp_line
 
         if hasattr(self, "stat_right"):
             self.stat_right.text = str(right)
@@ -5848,27 +6311,31 @@ class PerformanceScreen(Screen):
             valign="middle",
         )
         brand_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
-        role_lbl = Label(
-            text="PHARMA ASPIRANT ID",
+        self.id_role_lbl = Label(
+            text="0 XP  •  PHARMA ID",
             font_name=ui_kit.FONT_BOLD,
             font_size=ui_kit.METRICS["font_tiny"],
             color=ui_kit.COLORS["white_soft"],
             halign="right",
             valign="middle",
         )
-        role_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.id_role_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
         brand_row.add_widget(brand_lbl)
-        brand_row.add_widget(role_lbl)
+        brand_row.add_widget(self.id_role_lbl)
 
         user_row = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(12))
-        user_row.add_widget(
-            ui_kit.IconBadge(
-                icon="person",
-                bg_color=ui_kit.COLORS["lime_soft"],
-                icon_color=ui_kit.COLORS["lime_dark"],
-                badge_size=dp(50),
-            )
-        )
+        self.profile_avatar_btn = AvatarButton(badge_size=dp(54))
+        def _on_av_picked(new_id):
+            self.profile_avatar_btn.set_avatar(new_id)
+            try:
+                if self.manager and self.manager.has_screen("home"):
+                    hs = self.manager.get_screen("home")
+                    if hasattr(hs, "home_avatar_btn"):
+                        hs.home_avatar_btn.set_avatar(new_id)
+            except Exception:
+                pass
+        self.profile_avatar_btn.bind(on_release=lambda *_: open_avatar_picker(on_selected=_on_av_picked))
+        user_row.add_widget(self.profile_avatar_btn)
         u_txt = BoxLayout(orientation="vertical", spacing=dp(2))
         self.id_name_lbl = Label(
             text="Student",
@@ -6171,6 +6638,13 @@ class PerformanceScreen(Screen):
         return s_lbl, card
 
     def on_pre_enter(self, *args):
+        try:
+            if hasattr(self, 'profile_avatar_btn'):
+                self.profile_avatar_btn.set_avatar(get_selected_avatar_id())
+            if hasattr(self, 'id_role_lbl'):
+                self.id_role_lbl.text = f"{_current_user_xp()} XP  •  PHARMA ID"
+        except Exception:
+            pass
         # 1. Profile ID Card
         try:
             prof = get_user_profile()
