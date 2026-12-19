@@ -46,7 +46,14 @@ def _resolve_db_dir():
 _SHARED_EXAM_DB = "/storage/emulated/0/Download/exam_bank.db"
 
 
+def _is_local_dev_mode():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    return script_dir.startswith("/storage/emulated/0/Download") and os.path.exists(_SHARED_EXAM_DB)
+
+
 def _resolve_exam_db_path(app=None):
+    if _is_local_dev_mode():
+        return _SHARED_EXAM_DB
     if "ANDROID_ARGUMENT" in os.environ:
         running = app if app is not None else App.get_running_app()
         if running is not None and getattr(running, "user_data_dir", None):
@@ -136,6 +143,13 @@ def init_user_db():
         "last_wrong_ans TEXT, "
         "wrong_count INTEGER DEFAULT 1, "
         "timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)"
+    )
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS Theory_Progress ("
+        "note_id INTEGER PRIMARY KEY, "
+        "is_read INTEGER NOT NULL DEFAULT 0, "
+        "is_bookmarked INTEGER NOT NULL DEFAULT 0, "
+        "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
     )
     conn.commit()
     _ensure_stats_schema(conn)
@@ -7141,13 +7155,19 @@ class LeaderboardScreen(Screen):
 # --- SCREEN 9: ABOUT AUTHOR ---
 
 class TheoryNotesScreen(Screen):
-    """Offline subject-wise Theory Notes library powered by exam_bank.db (Light & Dark ready)."""
+    """3-Level (Subject > Unit > Topic) offline Theory Notes library (Light & Dark ready)."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.back_screen = "subjects"
         self.all_notes = []
-        self.selected_subject = "All Subjects"
+        self.progress_map = {}   # note_id -> (is_read, is_bookmarked)
+        self.level = "subjects"  # "subjects" | "units" | "topics"
+        self.sel_cat_id = None
+        self.sel_cat_name = ""
+        self.sel_subcat_id = None
+        self.sel_subcat_name = ""
+        self.show_pdfs = False
         self.search_query = ""
 
         root = BoxLayout(
@@ -7173,7 +7193,7 @@ class TheoryNotesScreen(Screen):
             width=dp(92),
             height=dp(38),
         )
-        back_btn.bind(on_release=lambda x: go_back(self.manager, fallback=self.back_screen))
+        back_btn.bind(on_release=self._on_back)
 
         title_col = BoxLayout(orientation="vertical", spacing=dp(1))
         self.hdr = Label(
@@ -7202,15 +7222,29 @@ class TheoryNotesScreen(Screen):
 
         title_col.add_widget(self.hdr)
         title_col.add_widget(self.sub_hdr)
+
+        self.bm_filter_btn = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"],
+            fg_rgba=ui_kit.COLORS["text"],
+            text="PDFs",
+            size_hint_x=None,
+            width=dp(72),
+            font_size=ui_kit.METRICS["font_tiny"],
+            radius=dp(12),
+        )
+        self.bm_filter_btn.bind(on_release=self._toggle_pdf_view)
+
         top.add_widget(back_btn)
         top.add_widget(title_col)
+        top.add_widget(self.bm_filter_btn)
         root.add_widget(top)
 
-        # Search + Subject filter
-        filter_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        # Search Bar
         self.search_inp = TextInput(
-            hint_text="Search theory chapters...",
+            hint_text="Search any topic, unit, or subject...",
             multiline=False,
+            size_hint_y=None,
+            height=dp(44),
             font_name=ui_kit.FONT_REGULAR,
             font_size=ui_kit.METRICS["font_sub"],
             background_normal="",
@@ -7222,24 +7256,9 @@ class TheoryNotesScreen(Screen):
             padding=[dp(12), dp(11), dp(12), dp(10)],
         )
         self.search_inp.bind(text=self._on_search)
+        root.add_widget(self.search_inp)
 
-        self.sub_sp = Spinner(
-            text="All Subjects",
-            values=["All Subjects"],
-            size_hint_x=0.44,
-            font_name=ui_kit.FONT_BOLD,
-            font_size=ui_kit.METRICS["font_tiny"],
-            background_normal="",
-            background_down="",
-            background_color=ui_kit.COLORS["card"],
-            color=ui_kit.COLORS["text"],
-        )
-        self.sub_sp.bind(text=self._on_subject_filter)
-        filter_row.add_widget(self.search_inp)
-        filter_row.add_widget(self.sub_sp)
-        root.add_widget(filter_row)
-
-        # Scrollable notes list
+        # Scrollable list
         scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
         self.list_box = BoxLayout(
             orientation="vertical",
@@ -7260,13 +7279,174 @@ class TheoryNotesScreen(Screen):
         self.search_inp.background_color = ui_kit.COLORS["card"]
         self.search_inp.foreground_color = ui_kit.COLORS["text"]
         self.search_inp.hint_text_color = ui_kit.COLORS["subtext"]
-        self.sub_sp.background_color = ui_kit.COLORS["card"]
-        self.sub_sp.color = ui_kit.COLORS["text"]
+        self._style_bm_btn()
         self._load_notes()
+
+    def _style_bm_btn(self):
+        if self.show_pdfs:
+            self.bm_filter_btn.set_style(ui_kit.COLORS["blue"], (1, 1, 1, 1))
+        else:
+            self.bm_filter_btn.set_style(ui_kit.COLORS["bg"], ui_kit.COLORS["text"])
+
+    def _toggle_pdf_view(self, *args):
+        self.show_pdfs = not self.show_pdfs
+        self._style_bm_btn()
+        self._render()
+
+    def _open_pdf_file(self, pdf_path, btn):
+        # 1. Android 10+ APK via androidstorage4kivy (requires shared URI)
+        try:
+            from androidstorage4kivy import SharedStorage, ShareSheet
+            shared_uri = SharedStorage().copy_to_shared(pdf_path)
+            if shared_uri:
+                ShareSheet().view_file(shared_uri)
+                return
+        except Exception as e:
+            print(f"[PDF Open] androidstorage4kivy skipped: {e}")
+
+        # 2. Pydroid 3 / Android native PDF Intent via pyjnius
+        try:
+            from jnius import autoclass
+            StrictMode = autoclass("android.os.StrictMode")
+            StrictMode.disableDeathOnFileUriExposure()
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            Uri = autoclass("android.net.Uri")
+            File = autoclass("java.io.File")
+            intent = Intent(Intent.ACTION_VIEW)
+            intent.setDataAndType(Uri.fromFile(File(pdf_path)), "application/pdf")
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            PythonActivity.mActivity.startActivity(intent)
+            return
+        except Exception as e:
+            print(f"[PDF Open] jnius fallback skipped: {e}")
+
+        btn.text = "In Download"
+        Clock.schedule_once(lambda dt: setattr(btn, "text", "Open"), 2.5)
+
+    def _delete_pdf_file(self, pdf_path):
+        try:
+            if os.path.isfile(pdf_path):
+                os.remove(pdf_path)
+        except Exception as e:
+            print(f"[PDF Delete] Error: {e}")
+        self._render()
+
+    def _render_pdfs(self):
+        pdf_dir = "/storage/emulated/0/Download/RxBank_PDFs"
+        files = []
+        if os.path.isdir(pdf_dir):
+            for fn in os.listdir(pdf_dir):
+                if fn.lower().endswith(".pdf"):
+                    fp = os.path.join(pdf_dir, fn)
+                    if os.path.isfile(fp):
+                        if self.search_query and self.search_query not in fn.lower():
+                            continue
+                        files.append((os.path.getmtime(fp), fn, fp, os.path.getsize(fp)))
+        files.sort(reverse=True)
+
+        self.hdr.text = "Downloaded PDFs"
+        self.sub_hdr.text = f"{len(files)} PDF{'s' if len(files) != 1 else ''}  •  RxBank_PDFs"
+        if not files:
+            self._add_empty("No Downloaded PDFs", "Open any theory note and tap Download PDF.")
+            return
+
+        for _, fn, fp, sz in files:
+            clean_name = os.path.splitext(fn)[0].replace("_", " ").strip()
+            kb = max(1, int(sz / 1024))
+            card = ui_kit.ElevatedCard(
+                orientation="horizontal",
+                size_hint_y=None,
+                height=dp(78),
+                padding=[dp(12), dp(10), dp(12), dp(10)],
+                spacing=dp(10),
+                radius=dp(16),
+            )
+            badge = ui_kit.IconBadge(
+                icon="PDF",
+                bg_color=(0.82, 0.24, 0.20, 0.16),
+                icon_color=(0.76, 0.18, 0.16, 1),
+                size=(dp(42), dp(42)),
+            )
+            col = BoxLayout(orientation="vertical", spacing=dp(2))
+            t_lbl = Label(
+                text=clean_name, font_name=ui_kit.FONT_BOLD, font_size=ui_kit.METRICS["font_h3"],
+                color=ui_kit.COLORS["text"], halign="left", valign="bottom", shorten=True, shorten_from="right",
+            )
+            t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            s_lbl = Label(
+                text=f"{kb} KB  •  Offline PDF", font_name=ui_kit.FONT_REGULAR, font_size=ui_kit.METRICS["font_tiny"],
+                color=ui_kit.COLORS["subtext"], halign="left", valign="top", shorten=True, shorten_from="right",
+            )
+            s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            col.add_widget(t_lbl)
+            col.add_widget(s_lbl)
+
+            open_btn = ui_kit.PillButton(text="Open", size_hint_x=None, width=dp(90), height=dp(36))
+            open_btn.bind(on_release=lambda x, p=fp, b=open_btn: self._open_pdf_file(p, b))
+
+            del_btn = _ChipBtn(
+                bg_rgba=(0.82, 0.24, 0.20, 0.16),
+                fg_rgba=(0.76, 0.18, 0.16, 1),
+                text="Del",
+                size_hint_x=None,
+                width=dp(52),
+                font_size=ui_kit.METRICS["font_tiny"],
+                radius=dp(12),
+            )
+            del_btn.bind(on_release=lambda x, p=fp: self._delete_pdf_file(p))
+
+            card.add_widget(badge)
+            card.add_widget(col)
+            card.add_widget(open_btn)
+            card.add_widget(del_btn)
+            self.list_box.add_widget(card)
+
+    def _on_back(self, *args):
+        if self.show_pdfs:
+            self.show_pdfs = False
+            self._style_bm_btn()
+            self._render()
+            return
+        if self.search_query:
+            self.search_inp.text = ""
+            return
+        if self.level == "topics":
+            self.level = "units"
+            self.sel_subcat_id = None
+            self.sel_subcat_name = ""
+            self._render()
+        elif self.level == "units":
+            self.level = "subjects"
+            self.sel_cat_id = None
+            self.sel_cat_name = ""
+            self._render()
+        else:
+            go_back(self.manager, fallback=self.back_screen)
+
+    def _on_search(self, instance, value):
+        self.search_query = (value or "").strip().lower()
+        self._render()
 
     def _load_notes(self):
         self.all_notes = []
-        subjects = ["All Subjects"]
+        self.progress_map = {}
+
+        # 1. Load local read/bookmark state from user_data.db
+        try:
+            uconn = sqlite3.connect(USER_DB_PATH)
+            uconn.execute(
+                "CREATE TABLE IF NOT EXISTS Theory_Progress ("
+                "note_id INTEGER PRIMARY KEY, is_read INTEGER NOT NULL DEFAULT 0, "
+                "is_bookmarked INTEGER NOT NULL DEFAULT 0, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+            )
+            for nid, is_r, is_b in uconn.execute("SELECT note_id, is_read, is_bookmarked FROM Theory_Progress").fetchall():
+                self.progress_map[nid] = (bool(is_r), bool(is_b))
+            uconn.close()
+        except Exception as e:
+            print(f"[TheoryNotesScreen] Progress load error: {e}")
+
+        # 2. Load notes joined with Categories, Subcategories, SubSubcategories + MCQ count
         conn = get_exam_conn()
         if conn:
             conn.row_factory = sqlite3.Row
@@ -7275,174 +7455,284 @@ class TheoryNotesScreen(Screen):
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='Theory_Notes'"
                 ).fetchone()
                 if tbl:
-                    rows = conn.execute(
-                        "SELECT t.id, t.title, t.content, t.is_premium, c.name AS subject "
-                        "FROM Theory_Notes t "
-                        "LEFT JOIN Categories c ON t.cat_id = c.id "
-                        "ORDER BY c.name ASC, t.id DESC"
-                    ).fetchall()
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(Theory_Notes)").fetchall()}
+                    has_hier = "subcat_id" in cols and "subsubcat_id" in cols
+                    has_rt = "read_time_min" in cols
+                    if has_hier:
+                        rt_expr = "COALESCE(t.read_time_min, 3)" if has_rt else "3"
+                        rows = conn.execute(
+                            f"SELECT t.id, t.cat_id, t.subcat_id, t.subsubcat_id, t.title, t.content, "
+                            f"t.is_premium, {rt_expr} AS read_time_min, "
+                            f"COALESCE(c.name, 'General') AS subject, "
+                            f"COALESCE(sc.name, 'General Chapters') AS unit, "
+                            f"COALESCE(ssc.name, t.title) AS topic, "
+                            f"(SELECT COUNT(*) FROM Questions q WHERE q.subsubcat_id = t.subsubcat_id) AS mcq_count "
+                            f"FROM Theory_Notes t "
+                            f"LEFT JOIN Categories c ON t.cat_id = c.id "
+                            f"LEFT JOIN Subcategories sc ON t.subcat_id = sc.id "
+                            f"LEFT JOIN SubSubcategories ssc ON t.subsubcat_id = ssc.id "
+                            f"ORDER BY c.name ASC, sc.name ASC, t.id ASC"
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT t.id, t.cat_id, NULL AS subcat_id, NULL AS subsubcat_id, t.title, t.content, "
+                            "t.is_premium, 3 AS read_time_min, "
+                            "COALESCE(c.name, 'General') AS subject, "
+                            "'General Chapters' AS unit, t.title AS topic, 0 AS mcq_count "
+                            "FROM Theory_Notes t "
+                            "LEFT JOIN Categories c ON t.cat_id = c.id "
+                            "ORDER BY c.name ASC, t.id DESC"
+                        ).fetchall()
                     self.all_notes = [dict(r) for r in rows]
-                    seen = set()
-                    for n in self.all_notes:
-                        s = n.get("subject") or "General"
-                        if s not in seen:
-                            seen.add(s)
-                            subjects.append(s)
             except Exception as e:
                 print(f"[TheoryNotesScreen] Load error: {e}")
             finally:
                 conn.close()
 
-        self.sub_sp.values = subjects
-        if self.selected_subject not in subjects:
-            self.selected_subject = "All Subjects"
-            self.sub_sp.text = "All Subjects"
-        self._render_list()
+        self._render()
 
-    def _on_search(self, instance, value):
-        self.search_query = (value or "").strip().lower()
-        self._render_list()
-
-    def _on_subject_filter(self, sp, txt):
-        self.selected_subject = txt or "All Subjects"
-        self._render_list()
-
-    def _render_list(self):
-        self.list_box.clear_widgets()
-        filtered = []
+    def _filtered_notes(self):
+        out = []
         for n in self.all_notes:
-            subj = n.get("subject") or "General"
-            if self.selected_subject != "All Subjects" and subj != self.selected_subject:
-                continue
             if self.search_query:
-                hay = f"{n.get('title', '')} {subj}".lower()
+                hay = f"{n.get('title', '')} {n.get('subject', '')} {n.get('unit', '')} {n.get('topic', '')}".lower()
                 if self.search_query not in hay:
                     continue
-            filtered.append(n)
+            out.append(n)
+        return out
 
-        cnt = len(filtered)
-        self.sub_hdr.text = f"{cnt} chapter{'s' if cnt != 1 else ''}  •  {self.selected_subject}"
+    def _render(self):
+        self.list_box.clear_widgets()
+        if self.show_pdfs:
+            self._render_pdfs()
+            return
+        notes = self._filtered_notes()
 
-        if not filtered:
-            empty = ui_kit.ElevatedCard(
-                orientation="vertical",
-                size_hint_y=None,
-                height=dp(136),
-                padding=dp(18),
-                spacing=dp(8),
-                radius=dp(16),
-            )
-            badge = ui_kit.IconBadge(
-                icon=ui_kit.ICONS.get("book", "B"),
-                bg_color=ui_kit.COLORS["blue_soft"],
-                icon_color=ui_kit.COLORS["blue_dark"],
-                size=(dp(44), dp(44)),
-                pos_hint={"center_x": 0.5},
-            )
-            e_t = Label(
-                text="No Theory Notes Yet",
-                font_name=ui_kit.FONT_BOLD,
-                font_size=ui_kit.METRICS["font_h3"],
-                color=ui_kit.COLORS["text"],
-                halign="center",
-                valign="middle",
-                size_hint_y=None,
-                height=dp(24),
-            )
-            e_t.bind(size=lambda w, s: setattr(w, "text_size", s))
-            e_s = Label(
-                text="Add chapters from Master App -> Theory Notes Injector.",
-                font_name=ui_kit.FONT_REGULAR,
-                font_size=ui_kit.METRICS["font_tiny"],
-                color=ui_kit.COLORS["subtext"],
-                halign="center",
-                valign="top",
-            )
-            e_s.bind(size=lambda w, s: setattr(w, "text_size", s))
-            empty.add_widget(badge)
-            empty.add_widget(e_t)
-            empty.add_widget(e_s)
-            self.list_box.add_widget(empty)
+        # Search mode shows matching topic cards directly
+        if self.search_query:
+            self.hdr.text = "Search Results"
+            self.sub_hdr.text = f"{len(notes)} note{'s' if len(notes) != 1 else ''} found"
+            if not notes:
+                self._add_empty("No Matching Notes", "Try another keyword or bookmark a chapter.")
+                return
+            for n in notes:
+                self._add_topic_card(n, show_subject=True)
             return
 
-        for note in filtered:
-            subj = note.get("subject") or "General"
-            preview = (note.get("content") or "").replace("\n", " ").strip()[:85]
-            if len(note.get("content") or "") > 85:
-                preview += "..."
+        if not notes:
+            self.hdr.text = "Theory Notes"
+            self.sub_hdr.text = "0 chapters available"
+            self._add_empty("No Theory Notes Yet", "Add chapters from Master App -> Theory Notes Injector.")
+            return
 
-            card = ui_kit.ElevatedCard(
-                orientation="horizontal",
-                size_hint_y=None,
-                height=dp(84),
-                padding=[dp(12), dp(10), dp(12), dp(10)],
-                spacing=dp(10),
-                radius=dp(16),
-            )
-            badge = ui_kit.IconBadge(
-                icon=ui_kit.ICONS.get("book", "B"),
-                bg_color=ui_kit.COLORS["blue_soft"],
-                icon_color=ui_kit.COLORS["blue_dark"],
-                size=(dp(44), dp(44)),
-            )
-            txt_col = BoxLayout(orientation="vertical", spacing=dp(2))
-            t_lbl = Label(
-                text=note.get("title", "Untitled"),
-                font_name=ui_kit.FONT_BOLD,
-                font_size=ui_kit.METRICS["font_h3"],
-                color=ui_kit.COLORS["text"],
-                halign="left",
-                valign="bottom",
-                shorten=True,
-                shorten_from="right",
-            )
-            t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
-            s_lbl = Label(
-                text=f"{subj}  •  {preview}",
-                font_name=ui_kit.FONT_REGULAR,
-                font_size=ui_kit.METRICS["font_tiny"],
-                color=ui_kit.COLORS["subtext"],
-                halign="left",
-                valign="top",
-                shorten=True,
-                shorten_from="right",
-            )
-            s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
-            txt_col.add_widget(t_lbl)
-            txt_col.add_widget(s_lbl)
+        if self.level == "subjects":
+            self.hdr.text = "Theory Notes"
+            groups = {}
+            for n in notes:
+                key = (n["cat_id"], n["subject"])
+                groups.setdefault(key, []).append(n)
+            self.sub_hdr.text = f"{len(groups)} Subject{'s' if len(groups) != 1 else ''}  •  {len(notes)} Notes"
+            for (cid, cname), items in groups.items():
+                read_cnt = sum(1 for it in items if self.progress_map.get(it["id"], (False, False))[0])
+                self._add_folder_card(
+                    title=cname,
+                    subtitle=f"{len(items)} Topic{'s' if len(items) != 1 else ''}  •  {read_cnt}/{len(items)} Read",
+                    btn_text="Open",
+                    on_tap=lambda x, c=cid, cn=cname: self._enter_subject(c, cn),
+                )
 
-            open_btn = ui_kit.PillButton(
-                text="Read",
-                size_hint_x=None,
-                width=dp(92),
-                height=dp(38),
-            )
-            open_btn.bind(on_release=lambda x, n=note: self._open_note(n))
+        elif self.level == "units":
+            self.hdr.text = self.sel_cat_name or "Units"
+            sub_notes = [n for n in notes if n["cat_id"] == self.sel_cat_id]
+            groups = {}
+            for n in sub_notes:
+                key = (n["subcat_id"], n["unit"])
+                groups.setdefault(key, []).append(n)
+            self.sub_hdr.text = f"{len(groups)} Unit{'s' if len(groups) != 1 else ''}  •  {len(sub_notes)} Notes"
+            for (scid, scname), items in groups.items():
+                read_cnt = sum(1 for it in items if self.progress_map.get(it["id"], (False, False))[0])
+                self._add_folder_card(
+                    title=scname,
+                    subtitle=f"{len(items)} Note{'s' if len(items) != 1 else ''}  •  {read_cnt}/{len(items)} Read",
+                    btn_text="Open",
+                    on_tap=lambda x, s=scid, sn=scname: self._enter_unit(s, sn),
+                )
 
-            card.add_widget(badge)
-            card.add_widget(txt_col)
-            card.add_widget(open_btn)
-            self.list_box.add_widget(card)
+        else:  # topics
+            self.hdr.text = self.sel_subcat_name or "Topics"
+            t_notes = [
+                n for n in notes
+                if n["cat_id"] == self.sel_cat_id and n["subcat_id"] == self.sel_subcat_id
+            ]
+            self.sub_hdr.text = f"{self.sel_cat_name}  •  {len(t_notes)} Note{'s' if len(t_notes) != 1 else ''}"
+            for n in t_notes:
+                self._add_topic_card(n, show_subject=False)
+
+    def _enter_subject(self, cid, cname):
+        self.sel_cat_id = cid
+        self.sel_cat_name = cname
+        self.level = "units"
+        self._render()
+
+    def _enter_unit(self, scid, scname):
+        self.sel_subcat_id = scid
+        self.sel_subcat_name = scname
+        self.level = "topics"
+        self._render()
+
+    def _add_empty(self, title, subtitle):
+        empty = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(136),
+            padding=dp(18),
+            spacing=dp(8),
+            radius=dp(16),
+        )
+        badge = ui_kit.IconBadge(
+            icon=ui_kit.ICONS.get("book", "B"),
+            bg_color=ui_kit.COLORS["blue_soft"],
+            icon_color=ui_kit.COLORS["blue_dark"],
+            size=(dp(44), dp(44)),
+            pos_hint={"center_x": 0.5},
+        )
+        e_t = Label(
+            text=title, font_name=ui_kit.FONT_BOLD, font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"], halign="center", valign="middle", size_hint_y=None, height=dp(24),
+        )
+        e_t.bind(size=lambda w, s: setattr(w, "text_size", s))
+        e_s = Label(
+            text=subtitle, font_name=ui_kit.FONT_REGULAR, font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"], halign="center", valign="top",
+        )
+        e_s.bind(size=lambda w, s: setattr(w, "text_size", s))
+        empty.add_widget(badge)
+        empty.add_widget(e_t)
+        empty.add_widget(e_s)
+        self.list_box.add_widget(empty)
+
+    def _add_folder_card(self, title, subtitle, btn_text, on_tap):
+        card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(78),
+            padding=[dp(12), dp(10), dp(12), dp(10)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        badge = ui_kit.IconBadge(
+            icon=ui_kit.ICONS.get("book", "B"),
+            bg_color=ui_kit.COLORS["blue_soft"],
+            icon_color=ui_kit.COLORS["blue_dark"],
+            size=(dp(42), dp(42)),
+        )
+        col = BoxLayout(orientation="vertical", spacing=dp(2))
+        t_lbl = Label(
+            text=title, font_name=ui_kit.FONT_BOLD, font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"], halign="left", valign="bottom", shorten=True, shorten_from="right",
+        )
+        t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        s_lbl = Label(
+            text=subtitle, font_name=ui_kit.FONT_REGULAR, font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"], halign="left", valign="top", shorten=True, shorten_from="right",
+        )
+        s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        col.add_widget(t_lbl)
+        col.add_widget(s_lbl)
+
+        btn = ui_kit.PillButton(text=btn_text, size_hint_x=None, width=dp(84), height=dp(36))
+        btn.bind(on_release=on_tap)
+
+        card.add_widget(badge)
+        card.add_widget(col)
+        card.add_widget(btn)
+        self.list_box.add_widget(card)
+
+    def _add_topic_card(self, note, show_subject=False):
+        is_read, is_bm = self.progress_map.get(note["id"], (False, False))
+        rt = note.get("read_time_min") or 3
+        mcqs = note.get("mcq_count") or 0
+        meta_parts = []
+        if show_subject:
+            meta_parts.append(note.get("subject") or "General")
+        meta_parts.append(f"{rt} min read")
+        if mcqs > 0:
+            meta_parts.append(f"{mcqs} MCQs")
+        if is_read:
+            meta_parts.append("Read")
+        if is_bm:
+            meta_parts.append("Saved")
+
+        card = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(84),
+            padding=[dp(12), dp(10), dp(12), dp(10)],
+            spacing=dp(10),
+            radius=dp(16),
+        )
+        badge_bg = (0.14, 0.62, 0.36, 0.18) if is_read else ui_kit.COLORS["blue_soft"]
+        badge_fg = (0.10, 0.52, 0.28, 1) if is_read else ui_kit.COLORS["blue_dark"]
+        badge = ui_kit.IconBadge(
+            icon="OK" if is_read else ui_kit.ICONS.get("book", "B"),
+            bg_color=badge_bg,
+            icon_color=badge_fg,
+            size=(dp(42), dp(42)),
+        )
+        col = BoxLayout(orientation="vertical", spacing=dp(2))
+        t_lbl = Label(
+            text=note.get("title", "Untitled"),
+            font_name=ui_kit.FONT_BOLD,
+            font_size=ui_kit.METRICS["font_h3"],
+            color=ui_kit.COLORS["text"],
+            halign="left",
+            valign="bottom",
+            shorten=True,
+            shorten_from="right",
+        )
+        t_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        s_lbl = Label(
+            text="  •  ".join(meta_parts),
+            font_name=ui_kit.FONT_REGULAR,
+            font_size=ui_kit.METRICS["font_tiny"],
+            color=ui_kit.COLORS["subtext"],
+            halign="left",
+            valign="top",
+            shorten=True,
+            shorten_from="right",
+        )
+        s_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        col.add_widget(t_lbl)
+        col.add_widget(s_lbl)
+
+        open_btn = ui_kit.PillButton(text="Read", size_hint_x=None, width=dp(84), height=dp(36))
+        open_btn.bind(on_release=lambda x, n=note: self._open_note(n))
+
+        card.add_widget(badge)
+        card.add_widget(col)
+        card.add_widget(open_btn)
+        self.list_box.add_widget(card)
 
     def _open_note(self, note):
         reader = self.manager.get_screen("theory_reader")
-        reader.load_note(
-            title=note.get("title", "Theory Note"),
-            subject=note.get("subject") or "General",
-            content=note.get("content", ""),
-        )
+        reader.load_note(note)
         goto(self.manager, "theory_reader", "left")
 
+
 class TheoryReaderScreen(Screen):
-    """Clean, Light & Dark Mode ready offline Theory Notes reader with font-size controls."""
+    """Dynamic block-based Theory Notes reader (JSON blocks + plain-text fallback, Light & Dark ready)."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.font_sp = 15
+        self.current_note = None
+        self.is_read = False
+        self.is_bookmarked = False
+        self._scalable_labels = []
 
         root = BoxLayout(
             orientation="vertical",
-            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(14)],
+            padding=[ui_kit.METRICS["pad_screen"], dp(12), ui_kit.METRICS["pad_screen"], dp(12)],
             spacing=dp(10),
         )
         self.card = root
@@ -7454,13 +7744,13 @@ class TheoryReaderScreen(Screen):
             size_hint_y=None,
             height=dp(58),
             padding=[dp(10), dp(8), dp(10), dp(8)],
-            spacing=dp(8),
+            spacing=dp(6),
             radius=dp(16),
         )
         back_btn = ui_kit.PillButton(
             text="< Back",
             size_hint_x=None,
-            width=dp(92),
+            width=dp(84),
             height=dp(38),
         )
         back_btn.bind(on_release=lambda x: goto(self.manager, "theory_notes", "right"))
@@ -7489,61 +7779,73 @@ class TheoryReaderScreen(Screen):
             shorten_from="right",
         )
         self.sub_lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
-
         title_col.add_widget(self.hdr)
         title_col.add_widget(self.sub_lbl)
 
         self.btn_sm = _ChipBtn(
-            bg_rgba=ui_kit.COLORS["bg"],
-            fg_rgba=ui_kit.COLORS["text"],
-            text="A-",
-            size_hint_x=None,
-            width=dp(46),
-            font_size=ui_kit.METRICS["font_sub"],
-            radius=dp(12),
+            bg_rgba=ui_kit.COLORS["bg"], fg_rgba=ui_kit.COLORS["text"],
+            text="A-", size_hint_x=None, width=dp(40),
+            font_size=ui_kit.METRICS["font_tiny"], radius=dp(10),
         )
         self.btn_lg = _ChipBtn(
-            bg_rgba=ui_kit.COLORS["blue_soft"],
-            fg_rgba=ui_kit.COLORS["blue_dark"],
-            text="A+",
-            size_hint_x=None,
-            width=dp(46),
-            font_size=ui_kit.METRICS["font_sub"],
-            radius=dp(12),
+            bg_rgba=ui_kit.COLORS["blue_soft"], fg_rgba=ui_kit.COLORS["blue_dark"],
+            text="A+", size_hint_x=None, width=dp(40),
+            font_size=ui_kit.METRICS["font_tiny"], radius=dp(10),
+        )
+        self.btn_bm = _ChipBtn(
+            bg_rgba=ui_kit.COLORS["bg"], fg_rgba=ui_kit.COLORS["text"],
+            text="Save", size_hint_x=None, width=dp(56),
+            font_size=ui_kit.METRICS["font_tiny"], radius=dp(10),
         )
         self.btn_sm.bind(on_release=lambda x: self._change_font(-2))
         self.btn_lg.bind(on_release=lambda x: self._change_font(2))
+        self.btn_bm.bind(on_release=self._toggle_bookmark)
 
         top.add_widget(back_btn)
         top.add_widget(title_col)
         top.add_widget(self.btn_sm)
         top.add_widget(self.btn_lg)
+        top.add_widget(self.btn_bm)
         root.add_widget(top)
 
-        # Reading Paper Card
-        paper = ui_kit.ElevatedCard(
+        # Scrollable Blocks Container
+        self.scroll = ScrollView(do_scroll_x=False, bar_width=dp(4))
+        self.blocks_box = BoxLayout(
             orientation="vertical",
-            padding=[dp(16), dp(14), dp(16), dp(14)],
+            spacing=dp(12),
+            size_hint_y=None,
+            padding=[0, dp(2), 0, dp(16)],
+        )
+        self.blocks_box.bind(minimum_height=self.blocks_box.setter("height"))
+        self.scroll.add_widget(self.blocks_box)
+        root.add_widget(self.scroll)
+
+        # Sticky Bottom Action Bar
+        self.bottom_bar = ui_kit.ElevatedCard(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(56),
+            padding=[dp(10), dp(8), dp(10), dp(8)],
+            spacing=dp(10),
             radius=dp(16),
         )
-        scroll = ScrollView(do_scroll_x=False, bar_width=dp(4))
-        self.body_lbl = Label(
-            text="",
-            font_name=ui_kit.FONT_REGULAR,
-            font_size=sp(self.font_sp),
-            color=ui_kit.COLORS["text"],
-            halign="left",
-            valign="top",
-            size_hint_y=None,
-            line_height=1.35,
+        self.btn_pdf = ui_kit.PillButton(
+            text="Download PDF",
+            size_hint_x=0.48,
+            height=dp(40),
         )
-        self.body_lbl.bind(
-            width=lambda w, val: setattr(w, "text_size", (val, None)),
-            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(24), dp(120))),
+        self.btn_pdf.bind(on_release=self._on_download_pdf)
+
+        self.btn_quiz = ui_kit.PillButton(
+            text="Practice MCQs ->",
+            size_hint_x=0.52,
+            height=dp(40),
         )
-        scroll.add_widget(self.body_lbl)
-        paper.add_widget(scroll)
-        root.add_widget(paper)
+        self.btn_quiz.bind(on_release=self._on_practice_mcqs)
+
+        self.bottom_bar.add_widget(self.btn_pdf)
+        self.bottom_bar.add_widget(self.btn_quiz)
+        root.add_widget(self.bottom_bar)
 
         self.add_widget(root)
 
@@ -7551,18 +7853,329 @@ class TheoryReaderScreen(Screen):
         sync_theme()
         self.hdr.color = ui_kit.COLORS["text"]
         self.sub_lbl.color = ui_kit.COLORS["blue"]
-        self.body_lbl.color = ui_kit.COLORS["text"]
         self.btn_sm.set_style(ui_kit.COLORS["bg"], ui_kit.COLORS["text"])
         self.btn_lg.set_style(ui_kit.COLORS["blue_soft"], ui_kit.COLORS["blue_dark"])
+        self._style_bm_btn()
+        if self.current_note:
+            self._render_blocks()
 
-    def load_note(self, title, subject, content):
-        self.hdr.text = str(title or "Theory Reader")
-        self.sub_lbl.text = (subject or "General").upper()
-        self.body_lbl.text = content or ""
+    def load_note(self, note_or_title, subject=None, content=None):
+        """Accepts a note dict (new) or (title, subject, content) for backward compatibility."""
+        if isinstance(note_or_title, dict):
+            self.current_note = dict(note_or_title)
+        else:
+            self.current_note = {
+                "id": None,
+                "title": note_or_title or "Theory Reader",
+                "subject": subject or "General",
+                "unit": "",
+                "subsubcat_id": None,
+                "content": content or "",
+                "read_time_min": 3,
+            }
+
+        self.hdr.text = str(self.current_note.get("title") or "Theory Reader")
+        subj = (self.current_note.get("subject") or "General").upper()
+        unit = (self.current_note.get("unit") or "").strip()
+        self.sub_lbl.text = f"{subj}  •  {unit}" if unit and unit != "General Chapters" else subj
+
+        # Load read / bookmark state
+        self.is_read = False
+        self.is_bookmarked = False
+        nid = self.current_note.get("id")
+        if nid is not None:
+            try:
+                uconn = sqlite3.connect(USER_DB_PATH)
+                row = uconn.execute(
+                    "SELECT is_read, is_bookmarked FROM Theory_Progress WHERE note_id=?", (nid,)
+                ).fetchone()
+                uconn.close()
+                if row:
+                    self.is_read, self.is_bookmarked = bool(row[0]), bool(row[1])
+            except Exception:
+                pass
+        self._style_bm_btn()
+
+        # Show/hide Practice MCQs button based on linked subsubcat_id
+        has_quiz = bool(self.current_note.get("subsubcat_id"))
+        self.btn_quiz.disabled = not has_quiz
+        self.btn_quiz.opacity = 1.0 if has_quiz else 0.45
+
+        self.scroll.scroll_y = 1.0
+        self._render_blocks()
+
+    def _style_bm_btn(self):
+        if self.is_bookmarked:
+            self.btn_bm.text = "Saved"
+            self.btn_bm.set_style(ui_kit.COLORS["blue"], (1, 1, 1, 1))
+        else:
+            self.btn_bm.text = "Save"
+            self.btn_bm.set_style(ui_kit.COLORS["bg"], ui_kit.COLORS["text"])
+
+    def _save_progress(self):
+        nid = self.current_note.get("id") if self.current_note else None
+        if nid is None:
+            return
+        try:
+            uconn = sqlite3.connect(USER_DB_PATH)
+            uconn.execute(
+                "INSERT INTO Theory_Progress (note_id, is_read, is_bookmarked, updated_at) "
+                "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(note_id) DO UPDATE SET "
+                "is_read=excluded.is_read, is_bookmarked=excluded.is_bookmarked, updated_at=CURRENT_TIMESTAMP",
+                (nid, 1 if self.is_read else 0, 1 if self.is_bookmarked else 0),
+            )
+            uconn.commit()
+            uconn.close()
+        except Exception as e:
+            print(f"[TheoryReaderScreen] Progress save error: {e}")
+
+    def _toggle_bookmark(self, *args):
+        self.is_bookmarked = not self.is_bookmarked
+        self._style_bm_btn()
+        self._save_progress()
+
+    def _toggle_read(self, btn):
+        self.is_read = not self.is_read
+        self._save_progress()
+        btn.text = "[Done] Completed  (Tap to Undo)" if self.is_read else "Mark as Completed"
 
     def _change_font(self, delta):
-        self.font_sp = max(12, min(24, self.font_sp + delta))
-        self.body_lbl.font_size = sp(self.font_sp)
+        self.font_sp = max(12, min(22, self.font_sp + delta))
+        for lbl, offset in self._scalable_labels:
+            lbl.font_size = sp(self.font_sp + offset)
+
+    def _make_lbl(self, text, bold=False, color=None, offset=0, line_height=1.35):
+        lbl = Label(
+            text=text,
+            markup=True,
+            font_name=ui_kit.FONT_BOLD if bold else ui_kit.FONT_REGULAR,
+            font_size=sp(self.font_sp + offset),
+            color=color if color is not None else ui_kit.COLORS["text"],
+            halign="left",
+            valign="top",
+            size_hint_y=None,
+            line_height=line_height,
+        )
+        lbl.bind(
+            width=lambda w, val: setattr(w, "text_size", (max(val, dp(40)), None)),
+            texture_size=lambda w, val: setattr(w, "height", max(val[1] + dp(4), dp(22))),
+        )
+        self._scalable_labels.append((lbl, offset))
+        return lbl
+
+    def _render_blocks(self):
+        import json as _json
+        self.blocks_box.clear_widgets()
+        self._scalable_labels = []
+        raw = (self.current_note.get("content") or "").strip()
+
+        parsed = None
+        if raw.startswith("{"):
+            try:
+                parsed = _json.loads(raw)
+            except Exception:
+                parsed = None
+
+        if isinstance(parsed, dict) and isinstance(parsed.get("blocks"), list):
+            for blk in parsed["blocks"]:
+                self._add_block_card(blk)
+        else:
+            # Plain-text fallback for legacy notes
+            card = ui_kit.ElevatedCard(
+                orientation="vertical", size_hint_y=None,
+                padding=[dp(14), dp(12), dp(14), dp(12)], spacing=dp(8), radius=dp(16),
+            )
+            card.bind(minimum_height=card.setter("height"))
+            card.add_widget(self._make_lbl(raw or "No content."))
+            self.blocks_box.add_widget(card)
+
+        # Mark as Completed button at the bottom of scroll
+        done_btn = ui_kit.PillButton(
+            text="[Done] Completed  (Tap to Undo)" if self.is_read else "Mark as Completed",
+            size_hint_y=None,
+            height=dp(44),
+        )
+        done_btn.bind(on_release=self._toggle_read)
+        self.blocks_box.add_widget(done_btn)
+
+    def _add_block_card(self, blk):
+        btype = (blk.get("type") or "").lower()
+        title = (blk.get("title") or "").strip()
+
+        card = ui_kit.ElevatedCard(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=[dp(14), dp(12), dp(14), dp(12)],
+            spacing=dp(6),
+            radius=dp(16),
+        )
+        card.bind(minimum_height=card.setter("height"))
+
+        if btype == "summary":
+            card.add_widget(self._make_lbl("OVERVIEW", bold=True, color=ui_kit.COLORS["blue"], offset=-2))
+            card.add_widget(self._make_lbl(blk.get("text", ""), offset=0))
+
+        elif btype == "bullets":
+            if title:
+                card.add_widget(self._make_lbl(title, bold=True, color=ui_kit.COLORS["blue"], offset=1))
+            for item in blk.get("items") or []:
+                card.add_widget(self._make_lbl(f"•  {item}"))
+
+        elif btype == "steps":
+            if title:
+                card.add_widget(self._make_lbl(title, bold=True, color=ui_kit.COLORS["blue"], offset=1))
+            for idx, item in enumerate(blk.get("items") or [], start=1):
+                card.add_widget(self._make_lbl(f"[b]{idx}.[/b]  {item}"))
+
+        elif btype == "table":
+            if title:
+                card.add_widget(self._make_lbl(title, bold=True, color=ui_kit.COLORS["blue"], offset=1))
+            headers = blk.get("headers") or []
+            rows = blk.get("rows") or []
+            for r in rows:
+                lines = []
+                for i, cell in enumerate(r):
+                    h = headers[i] if i < len(headers) else f"Col {i+1}"
+                    if i == 0:
+                        lines.append(f"[b]{cell}[/b]")
+                    else:
+                        lines.append(f"[b]{h}:[/b] {cell}")
+                card.add_widget(self._make_lbl("\n".join(lines), offset=-1, line_height=1.28))
+
+        elif btype == "callout":
+            style = (blk.get("style") or "pearl").lower()
+            accent_map = {
+                "warning": (0.82, 0.24, 0.20, 1),
+                "pearl": (0.80, 0.52, 0.06, 1),
+                "mnemonic": (0.45, 0.28, 0.78, 1),
+                "tip": (0.10, 0.58, 0.36, 1),
+            }
+            accent = accent_map.get(style, ui_kit.COLORS["blue"])
+            prefix_map = {"warning": "[!]", "pearl": "[PEARL]", "mnemonic": "[TRICK]", "tip": "[TIP]"}
+            pfx = prefix_map.get(style, "[NOTE]")
+            hdr_txt = title or style.upper()
+            card.add_widget(self._make_lbl(f"{pfx}  {hdr_txt}", bold=True, color=accent, offset=1))
+            for item in blk.get("items") or []:
+                card.add_widget(self._make_lbl(f"•  {item}"))
+
+        else:
+            # Universal crash-proof fallback for any future block type
+            if title:
+                card.add_widget(self._make_lbl(title, bold=True, color=ui_kit.COLORS["blue"], offset=1))
+            if blk.get("text"):
+                card.add_widget(self._make_lbl(str(blk["text"])))
+            for item in blk.get("items") or []:
+                card.add_widget(self._make_lbl(f"•  {item}"))
+
+        self.blocks_box.add_widget(card)
+
+    def _is_pdf_export_paid(self):
+        conn = get_exam_conn()
+        if not conn:
+            return False
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(App_Config)").fetchall()}
+            if "pdf_export_paid" in cols:
+                row = conn.execute("SELECT pdf_export_paid FROM App_Config WHERE id=1").fetchone()
+                return bool(row and row[0])
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return False
+
+    def _on_download_pdf(self, *args):
+        if not self.current_note:
+            return
+
+        # 1. Check remote monetization switch (App_Config.pdf_export_paid)
+        if self._is_pdf_export_paid():
+            is_pro = False
+            try:
+                prof = get_user_profile()
+                is_pro = bool(prof.get("is_premium") or prof.get("is_pro"))
+            except Exception:
+                pass
+            if not is_pro:
+                self.btn_pdf.text = "Pro Feature (Locked)"
+                Clock.schedule_once(lambda dt: setattr(self.btn_pdf, "text", "Download PDF"), 2.5)
+                return
+
+        self.btn_pdf.text = "Generating PDF..."
+        Clock.schedule_once(self._run_pdf_export, 0.05)
+
+    def _run_pdf_export(self, dt):
+        import json as _json
+        import tempfile as _tmp
+        try:
+            import notes_pdf
+        except Exception as e:
+            self.btn_pdf.text = "Install fpdf2 first"
+            print(f"[PDF Export] Import error: {e}")
+            Clock.schedule_once(lambda _dt: setattr(self.btn_pdf, "text", "Download PDF"), 3.0)
+            return
+
+        raw = (self.current_note.get("content") or "").strip()
+        note_data = None
+        if raw.startswith("{"):
+            try:
+                note_data = _json.loads(raw)
+            except Exception:
+                note_data = None
+
+        if not isinstance(note_data, dict) or not isinstance(note_data.get("blocks"), list):
+            note_data = {
+                "schema_version": 1,
+                "subject": self.current_note.get("subject") or "General",
+                "unit": self.current_note.get("unit") or "",
+                "topic": self.current_note.get("title") or "Theory Note",
+                "read_time_min": self.current_note.get("read_time_min") or 3,
+                "blocks": [{"type": "summary", "text": raw or "No content."}],
+            }
+
+        try:
+            # Generate PDF in a writable directory
+            dl_dir = "/storage/emulated/0/Download/RxBank_PDFs"
+            try:
+                os.makedirs(dl_dir, exist_ok=True)
+                out_dir = dl_dir
+            except Exception:
+                out_dir = _tmp.gettempdir()
+
+            pdf_path, json_path = notes_pdf.build_note_files(note_data, out_dir=out_dir)
+            if json_path and os.path.isfile(json_path):
+                try:
+                    os.remove(json_path)
+                except Exception:
+                    pass
+
+            # On Android 10+ APK, copy to public Downloads via androidstorage4kivy
+            try:
+                from androidstorage4kivy import SharedStorage
+                SharedStorage().copy_to_shared(pdf_path)
+            except Exception:
+                pass
+
+            self.btn_pdf.text = "PDF Saved!"
+            print(f"[PDF Export] Saved: {pdf_path}")
+        except Exception as e:
+            self.btn_pdf.text = "PDF Error"
+            print(f"[PDF Export] Error: {e}")
+
+        Clock.schedule_once(lambda _dt: setattr(self.btn_pdf, "text", "Download PDF"), 3.0)
+
+    def _on_practice_mcqs(self, *args):
+        if not self.current_note or not self.current_note.get("subsubcat_id"):
+            return
+        quiz_scr = self.manager.get_screen("quiz")
+        quiz_scr.prepare_topic_quiz(
+            ssid=self.current_note["subsubcat_id"],
+            topic_name=self.current_note.get("topic") or self.current_note.get("title") or "Quiz",
+            subject_name=self.current_note.get("subject") or "General",
+            back_screen="theory_reader",
+        )
+        goto(self.manager, "quiz", "left")
 
 class AboutAuthorScreen(Screen):
     """Modern ui_kit About Author & Platform Screen (Light & Dark Mode ready)."""
@@ -7865,7 +8478,7 @@ class StudentApp(App):
         if "ANDROID_ARGUMENT" in os.environ:
             os.makedirs(self.user_data_dir, exist_ok=True)
             USER_DB_PATH = os.path.join(self.user_data_dir, "user_data.db")
-            REPORTS_DB_PATH = os.path.join(self.user_data_dir, "reported_mcqs.db")
+            REPORTS_DB_PATH = "/storage/emulated/0/Download/reported_mcqs.db" if _is_local_dev_mode() else os.path.join(self.user_data_dir, "reported_mcqs.db")
             CRASH_LOG_PATH = os.path.join(self.user_data_dir, "student_crash_log.txt")
             local_app_db = os.path.join(self.user_data_dir, "exam_bank.db")
             bundled_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_bank.db")
